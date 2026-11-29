@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import regex as re
 from pydantic import (
@@ -29,6 +29,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Static,
 )
 
+WeightScaleRule = Literal["absmax", "4over6_mse"]
+
 # User-facing names addressable from quantization_config.
 QUANT_KEY_NAMES: dict[str, QuantKey] = {
     "fp8_per_tensor_static": kFp8StaticTensorSym,
@@ -40,6 +42,7 @@ QUANT_KEY_NAMES: dict[str, QuantKey] = {
     "mxfp8": kMxfp8Dynamic,
     "mxfp4": kMxfp4Dynamic,
     "int8_per_channel_static": kInt8StaticChannelSym,
+    "nvfp4": kNvfp4Static,
 }
 
 
@@ -82,6 +85,11 @@ class QuantSpec:
 
     activation: QuantKeyField = None
     """Activation quantization key, or a name from QUANT_KEY_NAMES."""
+
+    weight_scale_rule: WeightScaleRule = "absmax"
+    """How online NVFP4 MoE weights pick each 16-value block's scale:
+    "absmax" maps the block maximum to 6; "4over6_mse" also tries 4 and keeps
+    the scale with the lower squared reconstruction error."""
 
     def __str__(self) -> str:
         def quant_key_str(quant_key: QuantKey | None) -> str:

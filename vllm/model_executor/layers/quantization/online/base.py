@@ -245,6 +245,11 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 f"activation override (activation={spec.activation}) is not "
                 f"yet supported for online {cls.__name__}"
             )
+        if spec.weight_scale_rule != "absmax" and cls is not Nvfp4OnlineMoEMethod:
+            raise ValueError(
+                f"weight_scale_rule={spec.weight_scale_rule!r} is supported only "
+                f"for online NVFP4 MoE, not {cls.__name__}"
+            )
         return cls
 
     def resolve_quant_method_cls(
@@ -373,12 +378,14 @@ class OnlineQuantizationConfig(QuantizationConfig):
         # `targets` takes precedence over `moe` and `linear` and is exclusive.
         resolved = self.resolve_quant_method_cls(layer, prefix)
         if resolved is not None:
-            source, quant_key_str, target_pattern, _, quant_method_cls = resolved
+            source, quant_key_str, target_pattern, spec, quant_method_cls = resolved
             self.quantized_layers[prefix] = (
                 source.value,
                 quant_key_str,
                 target_pattern,
             )
+            if quant_method_cls is Nvfp4OnlineMoEMethod:
+                return Nvfp4OnlineMoEMethod(moe=layer.moe_config, spec=spec)
             if isinstance(layer, RoutedExperts):
                 assert issubclass(quant_method_cls, FusedMoEMethodBase)
                 return quant_method_cls(moe=layer.moe_config)
