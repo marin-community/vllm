@@ -74,7 +74,9 @@ rather than backport them; they become available once a refresh brings them in.
   - In config form the hand-off would hang off `--moe-backend deep_gemm_mega_moe`, the backend name this fork already uses for DeepSeek-V4. The static activation key should then be unnecessary, since that kernel scales each dispatched token itself; `weight_scale_rule` stays.
 
 A fused MTP head served as a V2 speculator gave a further +26.4% over prompt lookup. Its weights were trained on outputs
-of a private SFT and are not published. The drafter and its trainer can follow as separate PRs if useful.
+of a private SFT and are not published. The drafter and its checkpoint format are in
+[GrugMoE fused MTP head](../../features/speculative_decoding/grugmoe_mtp.md); the trainer is a companion PR to
+marin-community/marin.
 
 ## Calibrating the FP8 KV scales
 
