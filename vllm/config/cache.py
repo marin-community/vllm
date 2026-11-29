@@ -152,6 +152,13 @@ class CacheConfig:
     retain periodic checkpoints at the specified interval, which must be a
     multiple of the scheduler block size. ``None`` retains checkpoints densely.
     Applies only to sliding-window and Mamba cache groups."""
+    keep_sliding_window_prompt_end: bool = False
+    """Keep each sliding-window layer's blocks of the window that ends at the
+    prompt end until the request finishes, instead of freeing them once decode
+    moves past them, so the next turn of a multi-turn conversation can hit its
+    whole previous prompt after a reply longer than the window. Exact: it
+    changes which blocks are reused, not the computation. Only takes effect with
+    prefix caching."""
     kv_cache_dtype_skip_layers: list[str] = field(default_factory=list)
     """Layer patterns to skip KV cache quantization. Accepts layer indices
     (e.g., '0', '2', '4') or attention type names (e.g., 'sliding_window')."""
@@ -269,6 +276,7 @@ class CacheConfig:
             # Prefix-caching implementation detail (doesn't affect compiled graph).
             "prefix_match_unit",
             "enable_mamba_fine_grained_prefix_cache",
+            "keep_sliding_window_prompt_end",
             "mamba_page_size_padded",
             "skip_page_size_padded",
             "user_specified_block_size",

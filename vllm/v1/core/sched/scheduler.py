@@ -316,6 +316,9 @@ class Scheduler(SchedulerInterface):
             enable_mamba_fine_grained_prefix_cache=(
                 self.cache_config.enable_mamba_fine_grained_prefix_cache
             ),
+            keep_sliding_window_prompt_end=(
+                self.cache_config.keep_sliding_window_prompt_end
+            ),
         )
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
