@@ -240,7 +240,7 @@ class OnlineQuantizationConfig(QuantizationConfig):
         # Online method classes pick their own activation format internally.
         # Per-class activation overrides are not yet wired through; reject
         # explicit overrides until the relevant method class opts in.
-        if spec.activation is not None:
+        if spec.activation is not None and cls is not Nvfp4OnlineMoEMethod:
             raise ValueError(
                 f"activation override (activation={spec.activation}) is not "
                 f"yet supported for online {cls.__name__}"

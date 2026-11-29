@@ -9,6 +9,7 @@ or kernel option each one selects; the kernels themselves need a Blackwell
 
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -21,6 +22,9 @@ from vllm.config.quantization import (
     resolve_quantization_config,
 )
 from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.layers.fused_moe.experts.trtllm_nvfp4_moe import (
+    TrtLlmNvFp4ExpertsModular,
+)
 from vllm.model_executor.layers.quantization.online import nvfp4
 from vllm.model_executor.layers.quantization.online.base import (
     OnlineQuantizationConfig,
@@ -29,6 +33,7 @@ from vllm.model_executor.layers.quantization.online.nvfp4_weight_scales import (
     scaled_fp4_quant_4over6,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kNvfp4Dynamic,
     kNvfp4Static,
 )
 from vllm.platforms import current_platform
@@ -38,6 +43,7 @@ _ON_SM100 = current_platform.is_cuda() and current_platform.is_device_capability
 )
 _E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 NVFP4_4OVER6 = {"weight": "nvfp4", "weight_scale_rule": "4over6_mse"}
+NVFP4_STATIC_ACT = {"weight": "nvfp4", "activation": "nvfp4_static_global"}
 
 
 def test_weight_scale_rule_parses_from_quantization_config_json():
@@ -92,11 +98,17 @@ def test_quant_spec_fields_enter_the_compile_hash(tmp_path, as_dict):
             config = resolve_quantization_config("online", config)
         return _grug_model_config(tmp_path, config).compute_hash()
 
-    hashes = {model_hash(), model_hash(weight_scale_rule="4over6_mse")}
-    assert len(hashes) == 2
+    hashes = {
+        model_hash(),
+        model_hash(weight_scale_rule="4over6_mse"),
+        model_hash(activation="nvfp4_static_global"),
+    }
+    assert len(hashes) == 3
 
 
-def _method(monkeypatch, spec: QuantSpec) -> nvfp4.Nvfp4OnlineMoEMethod:
+def _method(
+    monkeypatch, spec: QuantSpec, experts_cls: type = TrtLlmNvFp4ExpertsModular
+) -> nvfp4.Nvfp4OnlineMoEMethod:
     """The method as OnlineQuantizationConfig builds it, off Blackwell."""
     monkeypatch.setattr(
         nvfp4.current_platform, "is_device_capability_family", lambda family: True
@@ -104,7 +116,7 @@ def _method(monkeypatch, spec: QuantSpec) -> nvfp4.Nvfp4OnlineMoEMethod:
     monkeypatch.setattr(
         nvfp4,
         "select_nvfp4_moe_backend",
-        lambda **kwargs: (object(), object),
+        lambda **kwargs: (object(), experts_cls),
     )
     layer = object.__new__(RoutedExperts)
     layer.moe_config = SimpleNamespace()
@@ -120,6 +132,51 @@ def test_rule_reaches_the_online_nvfp4_method(monkeypatch):
     assert _method(monkeypatch, QuantSpec(weight="nvfp4")).weight_scale_rule == (
         "absmax"
     )
+
+
+def _kernel_activation_options(monkeypatch, method) -> list[dict]:
+    """Run `_setup_kernel` with stub weights; return the kernel options it built."""
+    built: list[dict] = []
+    method.moe = SimpleNamespace(is_act_and_mul=True)
+    method.get_fused_moe_quant_config = Mock(return_value=object())
+    monkeypatch.setattr(
+        nvfp4,
+        "convert_to_nvfp4_moe_kernel_format",
+        Mock(return_value=tuple(object() for _ in range(8))),
+    )
+    monkeypatch.setattr(nvfp4, "replace_parameter", Mock())
+
+    def make_kernel(**kwargs):
+        built.append(kwargs)
+        return SimpleNamespace(
+            fused_experts=SimpleNamespace(process_weights_after_loading=Mock())
+        )
+
+    monkeypatch.setattr(nvfp4, "make_nvfp4_moe_kernel", make_kernel)
+    method._setup_kernel(Mock())
+    return built
+
+
+@pytest.mark.parametrize("static", [False, True])
+def test_static_activation_sets_the_trtllm_activation_scaling(monkeypatch, static):
+    spec = QuantSpec(**NVFP4_STATIC_ACT) if static else QuantSpec(weight="nvfp4")
+    assert (spec.activation == kNvfp4Dynamic) == static
+    (built,) = _kernel_activation_options(monkeypatch, _method(monkeypatch, spec))
+    assert built["experts_cls"] is TrtLlmNvFp4ExpertsModular
+    assert built["per_token_activation"] is not static
+
+
+def test_static_activation_requires_the_modular_trtllm_experts(monkeypatch):
+    with pytest.raises(ValueError, match="modular FlashInfer TRTLLM"):
+        _method(monkeypatch, QuantSpec(**NVFP4_STATIC_ACT), experts_cls=object)
+    method = _method(monkeypatch, QuantSpec(weight="nvfp4"), experts_cls=object)
+    (built,) = _kernel_activation_options(monkeypatch, method)
+    assert built["per_token_activation"]
+
+
+def test_online_nvfp4_refuses_other_activation_keys(monkeypatch):
+    with pytest.raises(ValueError, match="nvfp4_static_global"):
+        _method(monkeypatch, QuantSpec(weight="nvfp4", activation="mxfp8"))
 
 
 def test_other_methods_refuse_a_weight_scale_rule():

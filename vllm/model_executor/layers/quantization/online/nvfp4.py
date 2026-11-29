@@ -11,6 +11,9 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEQuantConfig,
 )
+from vllm.model_executor.layers.fused_moe.experts.trtllm_nvfp4_moe import (
+    TrtLlmNvFp4ExpertsModular,
+)
 from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
     convert_to_nvfp4_moe_kernel_format,
     make_nvfp4_moe_kernel,
@@ -93,8 +96,11 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
     """Online NVFP4 MoE quantization with per-token activation scales.
 
     Quantizes fp16/bf16 expert weights to NVFP4 at load time; the FlashInfer
-    TRTLLM kernel computes per-token activation scales at runtime. Blackwell
-    (SM100) only.
+    TRTLLM kernel computes per-token activation scales at runtime. With
+    ``activation="nvfp4_static_global"`` the modular TRTLLM experts, which
+    expert-parallel dispatch uses and which have no per-token mode, quantize
+    activations with the static unit input scales instead. Blackwell (SM100)
+    only.
     """
 
     def __init__(
@@ -109,11 +115,22 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
             )
         super().__init__(moe)
         self.weight_scale_rule = spec.weight_scale_rule
+        if spec.activation not in (None, kNvfp4Dynamic):
+            raise ValueError(
+                f"online NVFP4 MoE supports activation=None (per-token scales) "
+                f"or nvfp4_static_global, got {spec.activation}"
+            )
+        self.static_activation = spec.activation == kNvfp4Dynamic
         self.nvfp4_backend, self.experts_cls = select_nvfp4_moe_backend(
             config=self.moe,
             weight_key=kNvfp4Static,
             activation_key=kNvfp4Dynamic,
         )
+        if self.static_activation and self.experts_cls is not TrtLlmNvFp4ExpertsModular:
+            raise ValueError(
+                "online NVFP4 MoE with static activation scales requires the "
+                f"modular FlashInfer TRTLLM NVFP4 experts, got {self.experts_cls}"
+            )
 
     def process_weights_after_loading(self, layer: Module) -> None:
         if getattr(layer, "_already_called_process_weights_after_loading", False):
@@ -188,7 +205,7 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
                 experts_cls=self.experts_cls,
                 backend=self.nvfp4_backend,
                 routing_tables=layer._expert_routing_tables(),
-                per_token_activation=True,
+                per_token_activation=not self.static_activation,
             )
 
         self.moe_kernel.fused_experts.process_weights_after_loading(layer)

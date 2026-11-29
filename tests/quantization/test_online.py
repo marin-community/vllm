@@ -131,6 +131,7 @@ def test_online_nvfp4_reuses_kernel_when_weights_are_reprocessed(
     method.moe = SimpleNamespace(is_act_and_mul=True)
     method.nvfp4_backend = object()
     method.experts_cls = object
+    method.static_activation = False
     method.moe_quant_config = None
     method.moe_kernel = None
 

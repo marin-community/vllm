@@ -26,6 +26,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Dynamic,
     kMxfp4Static,
     kMxfp8Dynamic,
+    kNvfp4Dynamic,
     kNvfp4Static,
 )
 
@@ -43,6 +44,9 @@ QUANT_KEY_NAMES: dict[str, QuantKey] = {
     "mxfp4": kMxfp4Dynamic,
     "int8_per_channel_static": kInt8StaticChannelSym,
     "nvfp4": kNvfp4Static,
+    # Dynamic block scales under a static per-tensor global scale, the layout
+    # of NVFP4 checkpoints with input scales.
+    "nvfp4_static_global": kNvfp4Dynamic,
 }
 
 
