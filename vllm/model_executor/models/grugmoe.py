@@ -40,6 +40,9 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+from vllm.model_executor.layers.quantization.online.base import (
+    OnlineQuantizationConfig,
+)
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -1349,6 +1352,23 @@ class GrugMoeModel(nn.Module, EagleModelMixin):
         return hidden_states
 
 
+def _is_moe_only_online_quantization(quant_config: QuantizationConfig) -> bool:
+    """An online quantization config that quantizes only the routed experts,
+    the same way in every layer: a `moe` spec and no `linear` spec, `targets`
+    or `ignore` list (e.g. --quantization online --quantization-config
+    '{"moe": "mxfp8"}'). Attention, latent, shared-expert and router
+    projections stay in the model dtype."""
+    if not isinstance(quant_config, OnlineQuantizationConfig):
+        return False
+    args = quant_config.args
+    return (
+        args.moe is not None
+        and args.linear is None
+        and args.targets is None
+        and not args.ignore
+    )
+
+
 def _raise_for_unsupported_modes(vllm_config: VllmConfig) -> None:
     parallel_config = vllm_config.parallel_config
     is_tpu = current_platform.is_tpu()
@@ -1380,11 +1400,13 @@ def _raise_for_unsupported_modes(vllm_config: VllmConfig) -> None:
                 not isinstance(quant_config, Fp8Config)
                 or quant_config.is_checkpoint_fp8_serialized
             )
+            and not _is_moe_only_online_quantization(quant_config)
         )
     ):
         raise NotImplementedError(
-            "GrugMoE supports only online FP8 quantization on GPU "
-            "and unquantized execution on TPU"
+            "GrugMoE supports only online FP8 quantization or online "
+            "quantization of the routed experts alone on GPU, and "
+            "unquantized execution on TPU"
         )
     if not is_tpu and parallel_config.tensor_parallel_size != 1:
         raise NotImplementedError(
