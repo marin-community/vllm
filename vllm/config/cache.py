@@ -197,6 +197,12 @@ class CacheConfig:
     prompt tail. Off by default; only takes effect with `mamba_cache_mode`
     "align", EAGLE on the Mamba group, and a prefix match unit smaller than the
     Mamba block size."""
+    mamba_keep_prompt_end: bool = False
+    """In Mamba "align" mode, hold the hashed state blocks in the last 128
+    tokens of the prompt until the request finishes, instead of freeing them as
+    decode advances, so the next turn of a multi-turn conversation can hit its
+    whole previous prompt. Exact: it changes which blocks are reused, not the
+    computation. Only takes effect with prefix caching."""
     replayssm_buffer_len: int = Field(default=16, gt=0)
     """ReplaySSM logical history length B for Mamba2. Triton uses B physical
     rows and FlashInfer uses B+1. Kimi-K3 speculative decode does not use B.
@@ -277,6 +283,7 @@ class CacheConfig:
             "prefix_match_unit",
             "enable_mamba_fine_grained_prefix_cache",
             "keep_sliding_window_prompt_end",
+            "mamba_keep_prompt_end",
             "mamba_page_size_padded",
             "skip_page_size_padded",
             "user_specified_block_size",

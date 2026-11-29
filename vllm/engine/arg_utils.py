@@ -770,6 +770,7 @@ class EngineArgs:
     enable_mamba_fine_grained_prefix_cache: bool = (
         CacheConfig.enable_mamba_fine_grained_prefix_cache
     )
+    mamba_keep_prompt_end: bool = CacheConfig.mamba_keep_prompt_end
     replayssm_buffer_len: int = CacheConfig.replayssm_buffer_len
     use_replayssm: bool = CacheConfig.use_replayssm
 
@@ -1347,6 +1348,9 @@ class EngineArgs:
         cache_group.add_argument(
             "--enable-mamba-fine-grained-prefix-cache",
             **cache_kwargs["enable_mamba_fine_grained_prefix_cache"],
+        )
+        cache_group.add_argument(
+            "--mamba-keep-prompt-end", **cache_kwargs["mamba_keep_prompt_end"]
         )
         cache_group.add_argument(
             "--replayssm-buffer-len", **cache_kwargs["replayssm_buffer_len"]
@@ -2150,6 +2154,7 @@ class EngineArgs:
             enable_mamba_fine_grained_prefix_cache=(
                 self.enable_mamba_fine_grained_prefix_cache
             ),
+            mamba_keep_prompt_end=self.mamba_keep_prompt_end,
             replayssm_buffer_len=self.replayssm_buffer_len,
             use_replayssm=self.use_replayssm,
             kv_offloading_size=self.kv_offloading_size,

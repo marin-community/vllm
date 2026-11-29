@@ -22,9 +22,12 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core import kv_cache_manager as km
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
-from vllm.v1.core.kv_keep import swa_kept_block_range
+from vllm.v1.core.kv_keep import mamba_kept_block_range, swa_kept_block_range
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
@@ -37,6 +40,8 @@ from vllm.v1.request import Request, RequestStatus
 BLOCK_SIZE = 32
 SLIDING_WINDOW = 2048
 SWA = {"keep_sliding_window_prompt_end": True}
+MAMBA = {"mamba_keep_prompt_end": True}
+PROMPT_END = SWA | MAMBA
 
 
 class Sim:
@@ -206,7 +211,10 @@ def live_block_indices(manager, request_id):
 def test_keeps_default_off_and_stay_out_of_the_compile_hash():
     config = CacheConfig()
     assert not config.keep_sliding_window_prompt_end
-    assert CacheConfig(**SWA).compute_hash() == config.compute_hash()
+    assert not config.mamba_keep_prompt_end
+    for field in PROMPT_END:
+        keep = CacheConfig(**{field: True})
+        assert keep.compute_hash() == config.compute_hash()
 
 
 def test_keeps_off_take_the_stock_path():
@@ -218,7 +226,7 @@ def test_keeps_off_take_the_stock_path():
         scheduler_block_size=BLOCK_SIZE,
         hash_block_size=BLOCK_SIZE,
         enable_caching=False,
-        **SWA,
+        **PROMPT_END,
     )
     assert manager.coordinator.kv_keep is None
 
@@ -260,3 +268,47 @@ def test_swa_keep_holds_only_the_prompt_end_window():
     _, kept, _ = decode_blocks(SWA)
     lo, hi = swa_kept_block_range(6000, SLIDING_WINDOW, BLOCK_SIZE)
     assert kept == list(range(lo, hi)) + stock
+
+
+def test_mamba_kept_block_range():
+    # States after 5888..5984 tokens; token 6000 is in the middle of block 187.
+    assert mamba_kept_block_range(6000, 32) == (183, 187)
+    assert mamba_kept_block_range(64, 32) == (0, 2)
+    assert mamba_kept_block_range(31, 32) == (0, 0)
+    assert mamba_kept_block_range(4096, 64, slack=64) == (63, 64)
+
+
+@pytest.mark.parametrize("keeps,expected_hit", [(SWA, 0), (PROMPT_END, 5984)])
+def test_mamba_keep_next_turn_hits_its_prompt_after_a_long_reply(keeps, expected_hit):
+    """Under churn, "align" mode's freed prompt-end state is evicted during a
+    long reply; the next turn then finds its prompt in the attention groups
+    (the sliding window kept by its own keep) but no Mamba state."""
+    sim = Sim(num_blocks=1200, keeps=keeps)
+    prompt, _, _ = sim.turn(prompt_len=6000, reply=3000, churn_every=40)
+    assert sim.hit(prompt + sim.tokens(300)) == expected_hit
+
+
+def test_mamba_keep_blocks_longer_than_the_slack_hold_the_last_full_block():
+    sim = Sim(align=256, block_size=256, num_blocks=300, keeps=PROMPT_END)
+    prompt, _, _ = sim.turn(prompt_len=6100, reply=3000, churn_every=40)
+    assert sim.hit(prompt + sim.tokens(300)) == 5888
+
+
+def test_mamba_keep_holds_only_the_prompt_end_states():
+    def decode_blocks(keeps):
+        sim = Sim(keeps=keeps)
+        pool = sim.manager.block_pool
+        free_before = pool.get_num_free_blocks()
+        _, _, req = sim.turn(prompt_len=6000, reply=1000, finish=False)
+        live = live_block_indices(sim.manager_of(MambaManager), req.request_id)
+        sim.manager.free(req)
+        assert pool.get_num_free_blocks() == free_before
+        return live
+
+    stock = decode_blocks({})
+    # The stock path: only the running state is left.
+    assert len(stock) == 1
+    kept = decode_blocks(MAMBA)
+    # Retention interval 0 hashes only the state at the replay boundary (5984
+    # tokens, block 186) among the prompt's last states.
+    assert kept == [5984 // BLOCK_SIZE - 1] + stock

@@ -151,6 +151,7 @@ class KVCacheManager:
         watermark: float = 0.0,
         enable_mamba_fine_grained_prefix_cache: bool = False,
         keep_sliding_window_prompt_end: bool = False,
+        mamba_keep_prompt_end: bool = False,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap
@@ -203,6 +204,7 @@ class KVCacheManager:
             self.coordinator.single_type_managers,
             enable_caching=self.enable_caching,
             sliding_window_prompt_end=keep_sliding_window_prompt_end,
+            mamba_prompt_end=mamba_keep_prompt_end,
         )
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
