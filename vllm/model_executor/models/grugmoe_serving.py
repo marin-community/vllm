@@ -23,6 +23,14 @@ class GrugMoeServingConfig:
     repeating them to num_kv_heads (global layers of checkpoints with
     global_kv_heads < local_kv_heads). Exact."""
 
+    fuse_dense: StrictBool = False
+    """On CUDA, after loading: fuse q|k|v|attn_gate into one weight,
+    latent_down | each shared expert's gate, up into another, the shared
+    experts' down projections into one K-concatenated weight, and lay the
+    ShortConv weights out for causal_conv1d once. The projections' weights
+    become slices of the fused ones. Quantized projections are not fused.
+    Same math in fewer GEMMs; the reduction order differs."""
+
     @classmethod
     def from_vllm_config(cls, vllm_config: VllmConfig) -> "GrugMoeServingConfig":
         return cls(**vllm_config.additional_config.get(ADDITIONAL_CONFIG_KEY, {}))

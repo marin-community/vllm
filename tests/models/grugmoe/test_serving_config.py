@@ -12,6 +12,7 @@ from vllm.model_executor.models.grugmoe_serving import GrugMoeServingConfig
 # A non-default value of every lever that changes the graph or the numerics.
 LEVERS = {
     "global_kv_native": True,
+    "fuse_dense": True,
 }
 
 

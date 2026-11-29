@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+import vllm.envs as envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
@@ -24,7 +25,7 @@ from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
     _get_padding_mask,
 )
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.mamba_utils import (
@@ -650,6 +651,47 @@ def _apply_grug_linear(layer: ReplicatedLinear, x: torch.Tensor) -> torch.Tensor
     return output
 
 
+def _is_plain_projection(layer: nn.Module, dtype: torch.dtype) -> bool:
+    """An unquantized, bias-free projection whose weight F.linear can use.
+
+    Quantization methods own their weight layout, scales and GEMM, so fusing
+    their weights would bypass them."""
+    return (
+        isinstance(layer, ReplicatedLinear)
+        and layer.bias is None
+        and isinstance(layer.quant_method, UnquantizedLinearMethod)
+        and layer.weight.dtype == dtype
+    )
+
+
+def _fuse_weights(
+    weights: list[torch.Tensor], dim: int = 0
+) -> tuple[torch.Tensor, list[int]]:
+    """Concatenate weights along `dim` and re-point each one at its slice of
+    the result, so no second copy is kept and a later in-place weight update
+    (a reload) writes through to the fused tensor. Returns (fused, sizes)."""
+    fused = torch.cat([weight.data for weight in weights], dim=dim)
+    sizes = []
+    offset = 0
+    for weight in weights:
+        size = weight.shape[dim]
+        weight.data = fused.narrow(dim, offset, size)
+        sizes.append(size)
+        offset += size
+    return fused, sizes
+
+
+def _check_fused_views(fused: torch.Tensor, weights: list[torch.Tensor]) -> None:
+    if any(
+        weight.untyped_storage().data_ptr() != fused.untyped_storage().data_ptr()
+        for weight in weights
+    ):
+        raise RuntimeError(
+            "A fused GrugMoE weight no longer aliases its projections; "
+            "a weight update must write in place"
+        )
+
+
 class GrugMoeMLP(nn.Module):
     """QB-routed MoE with normalized sigmoid combine weights."""
 
@@ -829,10 +871,28 @@ class GrugMoeShortConv(MambaBase, nn.Module):
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
         self.kv_cache = (torch.tensor([]),)
+        # fuse_dense: the weight in causal_conv1d's layout, made
+        # once after loading instead of on every call.
+        self.register_buffer("conv_weight_kernel", None, persistent=False)
 
     def _conv_weight(self) -> torch.Tensor:
+        if self.conv_weight_kernel is not None:
+            return self.conv_weight_kernel
+        return self._kernel_layout_weight()
+
+    def _kernel_layout_weight(self) -> torch.Tensor:
         # causal_conv1d follows torch.conv1d's oldest-to-current convention.
         return self.weight.transpose(0, 1).flip(-1).contiguous()
+
+    def cache_conv_weight(self) -> None:
+        """Lay the weight out for causal_conv1d once (fuse_dense).
+        Later calls refresh it in place, which keeps CUDA graph addresses."""
+        if self.conv_weight_kernel is None:
+            self.register_buffer(
+                "conv_weight_kernel", self._kernel_layout_weight(), persistent=False
+            )
+        else:
+            self.conv_weight_kernel.copy_(self._kernel_layout_weight())
 
     def forward_impl(
         self,
@@ -1067,12 +1127,30 @@ class GrugMoeAttention(nn.Module):
             prefix=f"{prefix}.attn",
             attn_type=AttentionType.DECODER,
         )
+        # fuse_dense: q|k|v|attn_gate as one weight, whose row
+        # slices the four projections' weights become after loading.
+        self.register_buffer("qkvg_weight", None, persistent=False)
+        self.qkvg_sizes: list[int] = []
+
+    def fuse_dense_weights(self, dtype: torch.dtype) -> bool:
+        """Fuse q|k|v|attn_gate into one GEMM; False if they are quantized."""
+        projections = (self.q_proj, self.k_proj, self.v_proj, self.attn_gate)
+        weights = [projection.weight for projection in projections]
+        if self.qkvg_weight is not None:
+            _check_fused_views(self.qkvg_weight, weights)
+            return True
+        if not all(_is_plain_projection(p, dtype) for p in projections):
+            return False
+        fused, self.qkvg_sizes = _fuse_weights(weights)
+        self.register_buffer("qkvg_weight", fused, persistent=False)
+        return True
 
     def apply_xsa(
         self,
         hidden_states: torch.Tensor,
         attn_output: torch.Tensor,
         value_states: torch.Tensor,
+        gate_logits: torch.Tensor | None = None,
     ) -> torch.Tensor:
         num_tokens = hidden_states.shape[0]
         value_heads = value_states.view(
@@ -1084,8 +1162,9 @@ class GrugMoeAttention(nn.Module):
         dot = torch.sum(attn_heads * aligned_value, dim=-1, keepdim=True)
         value_norm_sq = torch.sum(aligned_value * aligned_value, dim=-1, keepdim=True)
         attn_heads = attn_heads - (dot / (value_norm_sq + 1e-6)) * aligned_value
-        gate = _apply_grug_linear(self.attn_gate, hidden_states)
-        gate = 2 * torch.sigmoid(gate)
+        if gate_logits is None:
+            gate_logits = _apply_grug_linear(self.attn_gate, hidden_states)
+        gate = 2 * torch.sigmoid(gate_logits)
         attn_heads = gate[..., None].to(attn_heads.dtype) * attn_heads
         return attn_heads.reshape(num_tokens, self.q_size)
 
@@ -1094,9 +1173,17 @@ class GrugMoeAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        q, _ = self.q_proj(hidden_states)
-        k, _ = self.k_proj(hidden_states)
-        v, _ = self.v_proj(hidden_states)
+        gate_logits = None
+        if self.qkvg_weight is not None:
+            q, k, v, gate_logits = F.linear(hidden_states, self.qkvg_weight).split(
+                self.qkvg_sizes, dim=-1
+            )
+            if self.sconv_k is not None:
+                k = k.contiguous()
+        else:
+            q, _ = self.q_proj(hidden_states)
+            k, _ = self.k_proj(hidden_states)
+            v, _ = self.v_proj(hidden_states)
         if self.sconv_k is not None:
             k = self.sconv_k(k)
 
@@ -1115,6 +1202,9 @@ class GrugMoeAttention(nn.Module):
         cache_kv_size = self.cache_kv_heads * self.head_dim
         k = k.reshape(num_tokens, cache_kv_size)
         v = v.reshape(num_tokens, cache_kv_size)
+        if gate_logits is not None:
+            # Row slices of the fused GEMM's output.
+            v = v.contiguous()
         if self.use_rope:
             q, k = self.rotary_emb(positions, q, k)
         q = q * self.cfg.qk_mult * self.qk_mult_scale
@@ -1130,7 +1220,7 @@ class GrugMoeAttention(nn.Module):
             ).reshape(num_tokens, self.q_size)
 
         attn_output = self.attn(q, k, v)
-        attn_output = self.apply_xsa(hidden_states, attn_output, v)
+        attn_output = self.apply_xsa(hidden_states, attn_output, v, gate_logits)
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -1229,6 +1319,65 @@ class GrugMoeDecoderLayer(nn.Module):
             if cfg.is_hero and cfg.sconv and "mlp" in cfg.sconv_sites
             else None
         )
+        # fuse_dense (Hero layers with a latent and shared
+        # experts): latent_down | each shared expert's gate, up as one weight,
+        # and the shared experts' down projections side by side, so one GEMM
+        # sums them. The projections' weights become slices of these.
+        self.register_buffer("mlp_in_weight", None, persistent=False)
+        self.register_buffer("shared_down_weight", None, persistent=False)
+        self.mlp_in_sizes: list[int] = []
+
+    def fuse_dense_weights(self, dtype: torch.dtype) -> bool:
+        """Fuse the layer's dense input and shared-expert projections.
+
+        False when the layer has no latent and shared experts to fuse, or
+        when any of them is quantized."""
+        mlp = self.mlp
+        inputs = [mlp.latent_down_proj] if mlp.latent_down_proj is not None else []
+        inputs += [p for se in self.shared_experts for p in (se.gate_proj, se.up_proj)]
+        downs = [se.down_proj for se in self.shared_experts]
+        if self.mlp_in_weight is not None:
+            _check_fused_views(self.mlp_in_weight, [p.weight for p in inputs])
+            _check_fused_views(self.shared_down_weight, [p.weight for p in downs])
+            return True
+        if (
+            mlp.latent_down_proj is None
+            or mlp.latent_up_proj is None
+            or mlp.latent_norm is None
+            or not self.shared_experts
+            or self.shared_expert is not None
+            or not all(
+                _is_plain_projection(p, dtype)
+                for p in (*inputs, *downs, mlp.latent_up_proj)
+            )
+        ):
+            return False
+        mlp_in, self.mlp_in_sizes = _fuse_weights([p.weight for p in inputs])
+        shared_down, _ = _fuse_weights([p.weight for p in downs], dim=1)
+        self.register_buffer("mlp_in_weight", mlp_in, persistent=False)
+        self.register_buffer("shared_down_weight", shared_down, persistent=False)
+        return True
+
+    def _fused_mlp(self, mlp_in: torch.Tensor) -> torch.Tensor:
+        """The MLP block on the fused weights (fuse_dense)."""
+        mlp = self.mlp
+        parts = F.linear(mlp_in, self.mlp_in_weight).split(self.mlp_in_sizes, dim=-1)
+        mlp.experts.router.bias = mlp.router.bias
+        routed = mlp.experts(
+            hidden_states=mlp.latent_norm(parts[0].contiguous()),
+            router_logits=mlp._router_logits(mlp_in),
+        )
+        mlp_out = mlp._expand_routed_output(routed).to(mlp_in.dtype)
+        shared_act = torch.cat(
+            [
+                F.silu(parts[1 + 2 * i]) * parts[2 + 2 * i]
+                for i in range(len(self.shared_experts))
+            ],
+            dim=-1,
+        )
+        # One GEMM over the concatenated K sums the shared experts' outputs
+        # in its FP32 accumulator.
+        return mlp_out + F.linear(shared_act, self.shared_down_weight)
 
     def forward(
         self,
@@ -1242,11 +1391,14 @@ class GrugMoeDecoderLayer(nn.Module):
         hidden_states = hidden_states + attn_out
 
         mlp_in = self.mlp_gated_norm(self.post_attention_layernorm(hidden_states))
-        mlp_out = self.mlp(mlp_in)
-        if self.shared_expert is not None:
-            mlp_out = mlp_out + self.shared_expert(mlp_in)
-        for shared_expert in self.shared_experts:
-            mlp_out = mlp_out + shared_expert(mlp_in)
+        if self.mlp_in_weight is not None:
+            mlp_out = self._fused_mlp(mlp_in)
+        else:
+            mlp_out = self.mlp(mlp_in)
+            if self.shared_expert is not None:
+                mlp_out = mlp_out + self.shared_expert(mlp_in)
+            for shared_expert in self.shared_experts:
+                mlp_out = mlp_out + shared_expert(mlp_in)
         if self.sconv_mlp is not None:
             mlp_out = self.sconv_mlp(mlp_out)
         return hidden_states + mlp_out
@@ -1608,6 +1760,43 @@ class GrugMoeForCausalLM(
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def process_weights_after_loading(self) -> None:
+        """Model-level post-load hook, after the first load and every reload."""
+        if self.config.serving.fuse_dense:
+            self.fuse_dense_weights()
+
+    def fuse_dense_weights(self) -> None:
+        """fuse_dense: fuse each layer's dense projections into
+        fewer GEMMs, with the old weights re-pointed at slices of the fused
+        ones, and lay ShortConv weights out once. On a reload the slices have
+        been updated in place; tensors derived from them are refreshed in
+        place, so captured CUDA graphs stay valid."""
+        if not current_platform.is_cuda_alike():
+            logger.warning_once("GrugMoE fuse_dense needs CUDA; ignoring it")
+            return
+        if envs.VLLM_BATCH_INVARIANT:
+            logger.warning_once(
+                "GrugMoE fuse_dense is ignored with VLLM_BATCH_INVARIANT"
+            )
+            return
+        dtype = self.model.params_dtype
+        attention = dense = conv = 0
+        for module in self.modules():
+            if isinstance(module, GrugMoeAttention):
+                attention += module.fuse_dense_weights(dtype)
+            elif isinstance(module, GrugMoeDecoderLayer):
+                dense += module.fuse_dense_weights(dtype)
+            elif isinstance(module, GrugMoeShortConv):
+                module.cache_conv_weight()
+                conv += 1
+        logger.info_once(
+            "GrugMoE fused dense weights: q|k|v|gate in %d layers, latent and "
+            "shared experts in %d layers, %d ShortConv weights laid out once",
+            attention,
+            dense,
+            conv,
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params_dict = dict(self.named_parameters())

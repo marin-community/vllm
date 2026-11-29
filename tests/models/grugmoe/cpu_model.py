@@ -62,3 +62,17 @@ class GQAStub(torch.nn.Module):
         s = torch.einsum("thd,shd->hts", q, k) / d**0.5
         s = s.masked_fill(torch.ones(t, t, dtype=torch.bool).triu(1), float("-inf"))
         return torch.einsum("hts,shd->thd", s.softmax(-1), v).reshape(t, h * d)
+
+
+class ExpertsStub(torch.nn.Module):
+    """Stands in for FusedMoE: every router column reaches the output."""
+
+    def __init__(self, router, **kwargs):
+        super().__init__()
+        self.router = router
+        self.last_logits: torch.Tensor | None = None
+
+    def forward(self, hidden_states, router_logits):
+        self.last_logits = router_logits
+        w = torch.sigmoid(router_logits + self.router.bias)
+        return hidden_states * w.mean(-1, keepdim=True) + w[:, 1:2] * w[:, -1:]
