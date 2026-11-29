@@ -35,6 +35,18 @@ Everything Marin adds on top of upstream is small and deliberate:
   `finalize_layerwise_reload` runs the model-level post-load hook as the first load
   does. Tests: `tests/models/grugmoe/` and
   `tests/quantization/test_online_nvfp4_grugmoe.py`.
+- **GrugMoE fused MTP head** — opt-in through `--speculative-config` (method
+  `mtp`, a `GrugMoeMTPModel` checkpoint): the head in
+  `vllm/model_executor/models/grugmoe_mtp.py`, its config in
+  `vllm/transformers_utils/configs/grugmoe_mtp.py`, the V2 speculator in
+  `vllm/v1/worker/gpu/spec_decode/grugmoe_mtp/` and the doc in
+  `docs/features/speculative_decoding/grugmoe_mtp.md`. Hooks: one registry line in
+  each of the three registries above, `grug_moe_mtp` in `MTPModelTypes` and
+  `SpeculativeConfig.use_grugmoe_mtp()` (`vllm/config/speculative.py`), the
+  `init_speculator` dispatch (`vllm/v1/worker/gpu/spec_decode/__init__.py`), the V1
+  runner refusal (`vllm/config/vllm.py`) and an example entry in
+  `tests/models/registry.py`. Tests: `tests/v1/spec_decode/test_grugmoe_mtp.py` and
+  `tests/models/grugmoe/test_mtp_kv_scales.py`.
 - **Surgical edits** — a scheduler held-request skip (`vllm/v1/core/sched/scheduler.py`),
   TPU head-padding validation (`vllm/config/model.py`), TPU/macOS build tweaks
   (`setup.py`), a logger tweak (`vllm/logger.py`), layerwise reload memory

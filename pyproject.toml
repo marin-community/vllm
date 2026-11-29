@@ -220,5 +220,9 @@ include = [
     "tools/grugmoe_kv_scales.py",
     "tests/models/grugmoe/**",
     "tests/quantization/test_online_nvfp4_grugmoe.py",
+    "vllm/model_executor/models/grugmoe_mtp.py",
+    "vllm/transformers_utils/configs/grugmoe_mtp.py",
+    "vllm/v1/worker/gpu/spec_decode/grugmoe_mtp/**",
+    "tests/v1/spec_decode/test_grugmoe_mtp.py",
     "infra/**",
 ]
