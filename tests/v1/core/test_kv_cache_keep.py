@@ -22,9 +22,14 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core import kv_cache_manager as km
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
-from vllm.v1.core.kv_keep import mamba_kept_block_range, swa_kept_block_range
+from vllm.v1.core.kv_keep import (
+    mamba_kept_block_range,
+    reply_boundary,
+    swa_kept_block_range,
+)
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
 )
@@ -42,6 +47,7 @@ SLIDING_WINDOW = 2048
 SWA = {"keep_sliding_window_prompt_end": True}
 MAMBA = {"mamba_keep_prompt_end": True}
 PROMPT_END = SWA | MAMBA
+REPLY = PROMPT_END | {"keep_reply_end": True}
 
 
 class Sim:
@@ -212,9 +218,25 @@ def test_keeps_default_off_and_stay_out_of_the_compile_hash():
     config = CacheConfig()
     assert not config.keep_sliding_window_prompt_end
     assert not config.mamba_keep_prompt_end
+    assert not config.keep_reply_end
     for field in PROMPT_END:
         keep = CacheConfig(**{field: True})
         assert keep.compute_hash() == config.compute_hash()
+    assert CacheConfig(**REPLY).compute_hash() == config.compute_hash()
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"keep_reply_end": True},
+        SWA | {"keep_reply_end": True},
+        MAMBA | {"keep_reply_end": True},
+        REPLY | {"enable_prefix_caching": False},
+    ],
+)
+def test_reply_keep_config_needs_prefix_caching_and_the_prompt_end_keeps(fields):
+    with pytest.raises(ValueError, match="keep_reply_end requires"):
+        CacheConfig(**fields)
 
 
 def test_keeps_off_take_the_stock_path():
@@ -226,7 +248,7 @@ def test_keeps_off_take_the_stock_path():
         scheduler_block_size=BLOCK_SIZE,
         hash_block_size=BLOCK_SIZE,
         enable_caching=False,
-        **PROMPT_END,
+        **REPLY,
     )
     assert manager.coordinator.kv_keep is None
 
@@ -312,3 +334,151 @@ def test_mamba_keep_holds_only_the_prompt_end_states():
     # Retention interval 0 hashes only the state at the replay boundary (5984
     # tokens, block 186) among the prompt's last states.
     assert kept == [5984 // BLOCK_SIZE - 1] + stock
+
+
+def last_boundary(num_committed, align):
+    return (num_committed - 1) // align * align
+
+
+def test_reply_boundary():
+    assert reply_boundary(6299, 6000, 64) == 6272
+    assert reply_boundary(6400, 6000, 64) == 6336
+    assert reply_boundary(6010, 6000, 64) == 0  # not past the prompt end
+    assert reply_boundary(1, 0, 64) == 0
+
+
+@pytest.mark.parametrize("align,spec,step", [(32, 0, 1), (64, 0, 1), (64, 3, 4)])
+def test_reply_keep_next_turn_hits_the_reply_end(align, spec, step):
+    sim = Sim(align=align, spec=spec, step=step, keeps=PROMPT_END)
+    prompt, out, _ = sim.turn(reply=300)
+    # Off: the reply-end keep stays out of the free path; the prompt end hits.
+    assert sim.keep.reply_alignment is None
+    assert sim.hit(prompt + out + sim.tokens(500)) == (6000 - 1) // align * align
+    assert not sim.keep.reply_stats
+
+    sim = Sim(align=align, spec=spec, step=step, keeps=REPLY)
+    prompt, out, req = sim.turn(reply=300)
+    assert req.num_computed_tokens == 6000 + 300 - 1
+    hit = sim.hit(prompt + out + sim.tokens(500))
+    assert hit == last_boundary(req.num_computed_tokens, align) and hit > 6000
+    assert sim.keep.reply_stats["kept"] == 1
+
+
+def test_reply_keep_survives_churn_and_a_reply_past_the_window():
+    sim = Sim(align=64, spec=3, step=4, num_blocks=1400, keeps=REPLY)
+    prompt, out, req = sim.turn(reply=3000, churn_every=40)
+    assert sim.hit(prompt + out + sim.tokens(500)) == last_boundary(
+        req.num_computed_tokens, 64
+    )
+    assert sim.keep.reply_stats["kept"] == 1
+    assert sim.keep.reply_stats["no_window"] == 0
+
+
+def test_reply_keep_leaves_the_prompt_end_intact():
+    sim = Sim(align=64, spec=3, step=4, num_blocks=1400, keeps=REPLY)
+    prompt, out, req = sim.turn(reply=1500, churn_every=40)
+    assert sim.hit(prompt + out + sim.tokens(500)) == last_boundary(
+        req.num_computed_tokens, 64
+    )
+    # A turn that resends only the prompt still hits the prompt end.
+    assert sim.hit(prompt + sim.tokens(300)) == (6000 - 1) // 64 * 64
+
+
+def test_reply_keep_short_reply_keeps_the_prompt_end():
+    sim = Sim(align=64, keeps=REPLY)
+    prompt, out, _ = sim.turn(reply=10)
+    assert sim.hit(prompt + out + sim.tokens(500)) == (6000 - 1) // 64 * 64
+    assert sim.keep.reply_stats["short"] == 1
+    assert sim.keep.reply_stats["kept"] == 0
+
+
+def test_reply_keep_reply_ending_on_a_boundary():
+    """The committed count is a multiple of the alignment: the running state
+    block is not hashed, the boundary below it is."""
+    sim = Sim(align=64, keeps=REPLY)
+    prompt, out, req = sim.turn(reply=6400 - 6000 + 1)
+    assert req.num_computed_tokens == 6400
+    assert sim.hit(prompt + out + sim.tokens(500)) == 6336
+
+
+def test_reply_keep_preempted_request_keeps_its_reply():
+    sim = Sim(align=64, spec=3, step=4, keeps=REPLY)
+    prompt, out, req = sim.turn(reply=500, finish=False)
+    sim.manager.free(req)  # a preemption frees a running request the same way
+    assert sim.hit(prompt + out + sim.tokens(500)) == last_boundary(
+        req.num_computed_tokens, 64
+    )
+    assert sim.keep.reply_stats["kept_preempted"] == 1
+    assert sim.keep.reply_stats["kept"] == 0
+
+
+def test_reply_keep_final_step_drafts_crossing_a_block():
+    """The last step's accepted drafts cross the boundary B: full-attention
+    blocks were hashed only up to the tokens known when that step was
+    allocated, so the block below B is hashed at free time."""
+    sim = Sim(align=64, spec=3, step=1, keeps=REPLY)
+    req = sim.request(sim.tokens(6000))
+    sim.prefill(req)
+    sim.decode(req, 334)
+    assert req.num_computed_tokens == 6333
+    assert sim.manager.allocate_slots(req, 4, num_lookahead_tokens=3) is not None
+    req.num_computed_tokens += 4
+    for _ in range(4):
+        req.append_output_token_ids(sim.rng.randrange(2, 30000))
+    full = sim.manager_of(FullAttentionManager)
+    assert full.req_to_blocks[req.request_id][6336 // BLOCK_SIZE - 1].block_hash is None
+    prompt, out = list(req.prompt_token_ids), list(req.output_token_ids)
+    req.status = RequestStatus.FINISHED_STOPPED
+    sim.manager.free(req)
+    assert sim.hit(prompt + out + sim.tokens(500)) == 6336
+    assert sim.keep.reply_stats["kept"] == 1
+    assert sim.keep.reply_stats["full_lag"] == 1
+
+
+def test_reply_keep_pop_blocks_for_free_keeps_the_reply_end():
+    """The free path that hands the blocks to the caller hashes the reply end
+    too."""
+    sim = Sim(align=64, keeps=REPLY)
+    prompt, out, req = sim.turn(reply=300, finish=False)
+    req.status = RequestStatus.FINISHED_STOPPED
+    sim.manager.block_pool.free_blocks(reversed(sim.manager.pop_blocks_for_free(req)))
+    assert sim.hit(prompt + out + sim.tokens(500)) == last_boundary(
+        req.num_computed_tokens, 64
+    )
+    assert not any(sim.keep.reply_end_holds.values())
+
+
+def decode_usage(keeps):
+    """Live blocks per group while a 5000-token prompt decodes 3000 tokens
+    (past the window, so the sliding window frees during decode), whether the
+    free returns every block, and the Mamba holds left after it."""
+    sim = Sim(align=64, spec=3, step=4, num_blocks=2000, keeps=keeps)
+    pool = sim.manager.block_pool
+    free_before = pool.get_num_free_blocks()
+    req = sim.request(sim.tokens(5000))
+    sim.prefill(req)
+    usage = []
+    for num_outputs in (1000, 2000, 2600, 3000):
+        sim.decode(req, num_outputs)
+        usage.append(
+            {type(m): len(live_block_indices(m, req.request_id)) for m in sim.managers}
+        )
+    sim.manager.free(req)
+    holds = any(sim.keep.reply_end_holds.values())
+    return usage, pool.get_num_free_blocks() == free_before, holds
+
+
+def test_reply_keep_holds_at_most_one_state_and_two_alignments():
+    stock, stock_freed, _ = decode_usage(PROMPT_END)
+    kept, kept_freed, holds = decode_usage(REPLY)
+    assert stock_freed and kept_freed and not holds
+    for a, b in zip(stock, kept):
+        # One Mamba boundary block and at most 2 alignments (128 tokens) of
+        # sliding-window blocks more than without the reply-end keep.
+        assert b[FullAttentionManager] == a[FullAttentionManager]
+        assert a[MambaManager] <= b[MambaManager] <= a[MambaManager] + 1
+        assert (
+            a[SlidingWindowManager]
+            <= b[SlidingWindowManager]
+            <= a[SlidingWindowManager] + 4
+        )

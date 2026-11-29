@@ -152,6 +152,7 @@ class KVCacheManager:
         enable_mamba_fine_grained_prefix_cache: bool = False,
         keep_sliding_window_prompt_end: bool = False,
         mamba_keep_prompt_end: bool = False,
+        keep_reply_end: bool = False,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap
@@ -205,6 +206,7 @@ class KVCacheManager:
             enable_caching=self.enable_caching,
             sliding_window_prompt_end=keep_sliding_window_prompt_end,
             mamba_prompt_end=mamba_keep_prompt_end,
+            reply_end=keep_reply_end,
         )
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
@@ -618,6 +620,8 @@ class KVCacheManager:
         Args:
             request: The request to free the blocks.
         """
+        if self.coordinator.kv_keep is not None:
+            self.coordinator.kv_keep.before_free(request)
         self.coordinator.free(request.request_id)
 
     def remove_skipped_blocks(
@@ -650,6 +654,8 @@ class KVCacheManager:
         Returns:
             The request's blocks in allocation order.
         """
+        if self.coordinator.kv_keep is not None:
+            self.coordinator.kv_keep.before_free(request)
         return self.coordinator.pop_blocks_for_free(request.request_id)
 
     def evict_blocks(self, block_ids: set[int]) -> None:

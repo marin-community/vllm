@@ -766,6 +766,7 @@ class EngineArgs:
     mamba_block_size: int | None = get_field(CacheConfig, "mamba_block_size")
     prefix_match_unit: int | None = get_field(CacheConfig, "prefix_match_unit")
     keep_sliding_window_prompt_end: bool = CacheConfig.keep_sliding_window_prompt_end
+    keep_reply_end: bool = CacheConfig.keep_reply_end
     mamba_cache_mode: MambaCacheMode = CacheConfig.mamba_cache_mode
     enable_mamba_fine_grained_prefix_cache: bool = (
         CacheConfig.enable_mamba_fine_grained_prefix_cache
@@ -1327,6 +1328,7 @@ class EngineArgs:
             "--keep-sliding-window-prompt-end",
             **cache_kwargs["keep_sliding_window_prompt_end"],
         )
+        cache_group.add_argument("--keep-reply-end", **cache_kwargs["keep_reply_end"])
         cache_group.add_argument(
             "--kv-sharing-fast-prefill", **cache_kwargs["kv_sharing_fast_prefill"]
         )
@@ -2145,6 +2147,7 @@ class EngineArgs:
             prefix_cache_retention_interval=self.prefix_cache_retention_interval,
             kv_cache_dtype_skip_layers=self.kv_cache_dtype_skip_layers,
             keep_sliding_window_prompt_end=self.keep_sliding_window_prompt_end,
+            keep_reply_end=self.keep_reply_end,
             kv_sharing_fast_prefill=self.kv_sharing_fast_prefill,
             mamba_cache_dtype=self.mamba_cache_dtype,
             mamba_ssm_cache_dtype=self.mamba_ssm_cache_dtype,

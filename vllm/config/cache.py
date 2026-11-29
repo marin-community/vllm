@@ -159,6 +159,14 @@ class CacheConfig:
     whole previous prompt after a reply longer than the window. Exact: it
     changes which blocks are reused, not the computation. Only takes effect with
     prefix caching."""
+    keep_reply_end: bool = False
+    """Also keep the Mamba "align" state and the sliding-window tail at the end
+    of each reply, hashed once when the request's blocks are freed (finish,
+    abort or preemption), so the next turn hits its previous prompt and reply
+    when the client resends the reply as the same token ids. Nothing is hashed
+    during decode. Requires prefix caching, `keep_sliding_window_prompt_end`
+    and `mamba_keep_prompt_end`. Exact: it changes which blocks are reused, not
+    the computation."""
     kv_cache_dtype_skip_layers: list[str] = field(default_factory=list)
     """Layer patterns to skip KV cache quantization. Accepts layer indices
     (e.g., '0', '2', '4') or attention type names (e.g., 'sliding_window')."""
@@ -284,6 +292,7 @@ class CacheConfig:
             "enable_mamba_fine_grained_prefix_cache",
             "keep_sliding_window_prompt_end",
             "mamba_keep_prompt_end",
+            "keep_reply_end",
             "mamba_page_size_padded",
             "skip_page_size_padded",
             "user_specified_block_size",
@@ -331,6 +340,19 @@ class CacheConfig:
             self.user_specified_block_size = True
         if self.mamba_block_size is not None:
             self.user_specified_mamba_block_size = True
+        return self
+
+    @model_validator(mode="after")
+    def _validate_keep_reply_end(self) -> "CacheConfig":
+        if self.keep_reply_end and not (
+            self.enable_prefix_caching
+            and self.keep_sliding_window_prompt_end
+            and self.mamba_keep_prompt_end
+        ):
+            raise ValueError(
+                "keep_reply_end requires enable_prefix_caching, "
+                "keep_sliding_window_prompt_end and mamba_keep_prompt_end."
+            )
         return self
 
     @field_validator("mamba_cache_mode", mode="after")

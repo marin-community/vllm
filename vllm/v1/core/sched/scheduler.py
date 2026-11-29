@@ -320,6 +320,7 @@ class Scheduler(SchedulerInterface):
                 self.cache_config.keep_sliding_window_prompt_end
             ),
             mamba_keep_prompt_end=self.cache_config.mamba_keep_prompt_end,
+            keep_reply_end=self.cache_config.keep_reply_end,
         )
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
