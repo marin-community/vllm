@@ -1326,20 +1326,38 @@ class GrugMoeDecoderLayer(nn.Module):
         self.register_buffer("mlp_in_weight", None, persistent=False)
         self.register_buffer("shared_down_weight", None, persistent=False)
         self.mlp_in_sizes: list[int] = []
+        # router_bf16 (Hero): the router as a dot in the hidden
+        # dtype, as Hero training computes it, on a copy of the FP32 router
+        # weight rounded to that dtype: the last rows of mlp_in_weight, or
+        # router_weight_bf16 when the dense projections are not fused.
+        self.mlp_in_has_router = False
+        self.register_buffer("router_weight_bf16", None, persistent=False)
 
-    def fuse_dense_weights(self, dtype: torch.dtype) -> bool:
+    def fuse_dense_weights(self, dtype: torch.dtype, router_bf16: bool = False) -> bool:
         """Fuse the layer's dense input and shared-expert projections.
 
         False when the layer has no latent and shared experts to fuse, or
-        when any of them is quantized."""
+        when any of them is quantized. A second call (after a reload) checks
+        the slices and refreshes the derived router copy in place."""
         mlp = self.mlp
         inputs = [mlp.latent_down_proj] if mlp.latent_down_proj is not None else []
         inputs += [p for se in self.shared_experts for p in (se.gate_proj, se.up_proj)]
         downs = [se.down_proj for se in self.shared_experts]
+        router = mlp.router.weight
         if self.mlp_in_weight is not None:
             _check_fused_views(self.mlp_in_weight, [p.weight for p in inputs])
             _check_fused_views(self.shared_down_weight, [p.weight for p in downs])
+            if self.mlp_in_has_router:
+                self.mlp_in_weight[-router.shape[0] :].copy_(router)
             return True
+        if self.router_weight_bf16 is not None:
+            self.router_weight_bf16.copy_(router)
+            return False
+        router_bf16 = (
+            router_bf16
+            and mlp.cfg.is_hero
+            and isinstance(mlp.router.quant_method, UnquantizedLinearMethod)
+        )
         if (
             mlp.latent_down_proj is None
             or mlp.latent_up_proj is None
@@ -1351,21 +1369,46 @@ class GrugMoeDecoderLayer(nn.Module):
                 for p in (*inputs, *downs, mlp.latent_up_proj)
             )
         ):
+            if router_bf16:
+                self.register_buffer(
+                    "router_weight_bf16", router.data.to(dtype), persistent=False
+                )
             return False
-        mlp_in, self.mlp_in_sizes = _fuse_weights([p.weight for p in inputs])
+        weights = [p.weight for p in inputs]
+        if router_bf16:
+            # A derived copy: the router keeps its own FP32 weight.
+            weights.append(router.data.to(dtype))
+        mlp_in, self.mlp_in_sizes = _fuse_weights(weights)
         shared_down, _ = _fuse_weights([p.weight for p in downs], dim=1)
+        self.mlp_in_has_router = router_bf16
         self.register_buffer("mlp_in_weight", mlp_in, persistent=False)
         self.register_buffer("shared_down_weight", shared_down, persistent=False)
         return True
 
     def _fused_mlp(self, mlp_in: torch.Tensor) -> torch.Tensor:
-        """The MLP block on the fused weights (fuse_dense)."""
+        """The MLP block on the fused weights (fuse_dense) or with the BF16
+        router dot alone (router_bf16)."""
         mlp = self.mlp
-        parts = F.linear(mlp_in, self.mlp_in_weight).split(self.mlp_in_sizes, dim=-1)
         mlp.experts.router.bias = mlp.router.bias
+        if self.mlp_in_weight is None:
+            router_logits = F.linear(mlp_in, self.router_weight_bf16).float()
+            routed = mlp.experts(
+                hidden_states=mlp._routed_input(mlp_in),
+                router_logits=router_logits,
+            )
+            mlp_out = mlp._expand_routed_output(routed).to(mlp_in.dtype)
+            for shared_expert in self.shared_experts:
+                mlp_out = mlp_out + shared_expert(mlp_in)
+            return mlp_out
+        parts = F.linear(mlp_in, self.mlp_in_weight).split(self.mlp_in_sizes, dim=-1)
+        if self.mlp_in_has_router:
+            # A dot in the hidden dtype, then FP32 for the QB bias and top-k.
+            router_logits = parts[-1].float()
+        else:
+            router_logits = mlp._router_logits(mlp_in)
         routed = mlp.experts(
             hidden_states=mlp.latent_norm(parts[0].contiguous()),
-            router_logits=mlp._router_logits(mlp_in),
+            router_logits=router_logits,
         )
         mlp_out = mlp._expand_routed_output(routed).to(mlp_in.dtype)
         shared_act = torch.cat(
@@ -1391,7 +1434,7 @@ class GrugMoeDecoderLayer(nn.Module):
         hidden_states = hidden_states + attn_out
 
         mlp_in = self.mlp_gated_norm(self.post_attention_layernorm(hidden_states))
-        if self.mlp_in_weight is not None:
+        if self.mlp_in_weight is not None or self.router_weight_bf16 is not None:
             mlp_out = self._fused_mlp(mlp_in)
         else:
             mlp_out = self.mlp(mlp_in)
@@ -1781,21 +1824,24 @@ class GrugMoeForCausalLM(
             )
             return
         dtype = self.model.params_dtype
+        router_bf16 = self.config.serving.router_bf16
         attention = dense = conv = 0
         for module in self.modules():
             if isinstance(module, GrugMoeAttention):
                 attention += module.fuse_dense_weights(dtype)
             elif isinstance(module, GrugMoeDecoderLayer):
-                dense += module.fuse_dense_weights(dtype)
+                dense += module.fuse_dense_weights(dtype, router_bf16)
             elif isinstance(module, GrugMoeShortConv):
                 module.cache_conv_weight()
                 conv += 1
         logger.info_once(
             "GrugMoE fused dense weights: q|k|v|gate in %d layers, latent and "
-            "shared experts in %d layers, %d ShortConv weights laid out once",
+            "shared experts in %d layers, %d ShortConv weights laid out once "
+            "(BF16 router dot: %s)",
             attention,
             dense,
             conv,
+            router_bf16,
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

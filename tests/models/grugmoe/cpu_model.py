@@ -75,4 +75,5 @@ class ExpertsStub(torch.nn.Module):
     def forward(self, hidden_states, router_logits):
         self.last_logits = router_logits
         w = torch.sigmoid(router_logits + self.router.bias)
-        return hidden_states * w.mean(-1, keepdim=True) + w[:, 1:2] * w[:, -1:]
+        out = hidden_states * w.mean(-1, keepdim=True) + w[:, 1:2] * w[:, -1:]
+        return out.to(hidden_states.dtype)

@@ -9,10 +9,12 @@ from pydantic import ValidationError
 from vllm.config import DeviceConfig, VllmConfig
 from vllm.model_executor.models.grugmoe_serving import GrugMoeServingConfig
 
-# A non-default value of every lever that changes the graph or the numerics.
+# Each lever that changes the graph or the numerics, turned on, with the
+# levers it needs.
 LEVERS = {
-    "global_kv_native": True,
-    "fuse_dense": True,
+    "global_kv_native": {"global_kv_native": True},
+    "fuse_dense": {"fuse_dense": True},
+    "router_bf16": {"fuse_dense": True, "router_bf16": True},
 }
 
 
@@ -29,13 +31,13 @@ def test_absent_block_is_stock():
     )
 
 
-@pytest.mark.parametrize("name", sorted(LEVERS))
-def test_each_lever_changes_the_compile_hash(name):
-    stock = _vllm_config({}).compute_hash()
-    config = _vllm_config({name: LEVERS[name]})
-    assert config.compute_hash() != stock
-    parsed = GrugMoeServingConfig.from_vllm_config(config)
-    assert parsed != GrugMoeServingConfig()
+def test_each_lever_changes_the_compile_hash():
+    hashes = {name: _vllm_config(on).compute_hash() for name, on in LEVERS.items()}
+    hashes["stock"] = _vllm_config({}).compute_hash()
+    assert len(set(hashes.values())) == len(hashes)
+    for block in LEVERS.values():
+        parsed = GrugMoeServingConfig.from_vllm_config(_vllm_config(block))
+        assert all(getattr(parsed, key) == value for key, value in block.items())
 
 
 @pytest.mark.parametrize(
@@ -45,3 +47,8 @@ def test_each_lever_changes_the_compile_hash(name):
 def test_unknown_keys_and_loose_types_fail(block):
     with pytest.raises(ValidationError):
         GrugMoeServingConfig.from_vllm_config(_vllm_config(block))
+
+
+def test_router_bf16_requires_fuse_dense():
+    with pytest.raises(ValidationError, match="router_bf16 requires fuse_dense"):
+        GrugMoeServingConfig(router_bf16=True)

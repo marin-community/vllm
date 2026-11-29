@@ -6,7 +6,7 @@ Every lever defaults to the stock behavior. VllmConfig.compute_hash hashes
 additional_config as JSON, so each lever enters the compile cache key.
 """
 
-from pydantic import StrictBool
+from pydantic import StrictBool, model_validator
 
 from vllm.config import VllmConfig
 from vllm.config.utils import config
@@ -30,6 +30,18 @@ class GrugMoeServingConfig:
     ShortConv weights out for causal_conv1d once. The projections' weights
     become slices of the fused ones. Quantized projections are not fused.
     Same math in fewer GEMMs; the reduction order differs."""
+
+    router_bf16: StrictBool = False
+    """With fuse_dense: compute Hero checkpoints' router as a dot in the
+    hidden dtype (BF16), as Hero training does, instead of an FP32 x FP32 dot
+    rounded to BF16 after. The QB bias and top-k stay in FP32. Changes the
+    router dot's numerics."""
+
+    @model_validator(mode="after")
+    def _check_dependencies(self) -> "GrugMoeServingConfig":
+        if self.router_bf16 and not self.fuse_dense:
+            raise ValueError("GrugMoE router_bf16 requires fuse_dense")
+        return self
 
     @classmethod
     def from_vllm_config(cls, vllm_config: VllmConfig) -> "GrugMoeServingConfig":
