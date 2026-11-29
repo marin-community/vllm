@@ -17,6 +17,9 @@ LEVERS = {
     "router_bf16": {"fuse_dense": True, "router_bf16": True},
     "fuse_route": {"fuse_route": True},
     "fuse_sconv": {"fuse_sconv": True},
+    "kv_scales": {"kv_scales": {"path": "scales.json", "sha256": "0" * 64}},
+    "kv_scales_contents": {"kv_scales": {"path": "scales.json", "sha256": "1" * 64}},
+    "match_xsa_v": {"match_xsa_v": True},
 }
 
 
@@ -39,7 +42,7 @@ def test_each_lever_changes_the_compile_hash():
     assert len(set(hashes.values())) == len(hashes)
     for block in LEVERS.values():
         parsed = GrugMoeServingConfig.from_vllm_config(_vllm_config(block))
-        assert all(getattr(parsed, key) == value for key, value in block.items())
+        assert all(getattr(parsed, key) for key in block)
 
 
 @pytest.mark.parametrize(

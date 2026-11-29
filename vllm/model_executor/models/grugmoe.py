@@ -2,6 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Correctness-first GPU and TPU implementation of Marin GrugMoE."""
 
+import atexit
+import json
+import os
+import socket
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from itertools import islice
@@ -72,7 +76,7 @@ from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionMetadat
 
 # Importing grugmoe_kernels also registers vllm::grug_moe_route.
 from . import grugmoe_kernels
-from .grugmoe_serving import GrugMoeServingConfig
+from .grugmoe_serving import GrugMoeServingConfig, QKVScales, read_kv_scales
 from .interfaces import (
     EagleModelMixin,
     HasInnerState,
@@ -92,6 +96,9 @@ _UNQUANTIZED_METHOD = "unquantized"
 _HERO_ARTIFACT_SCHEMA_VERSION = 2
 _HERO_LOG_SCALING_ARTIFACT_SCHEMA_VERSION = 3
 _SUPPORTED_SCONV_SITES = frozenset({"k", "attn", "mlp"})
+# KV cache dtypes stored as E4M3, the format the calibrated scales are for.
+_E4M3_KV_CACHE_DTYPES = ("fp8", "fp8_e4m3")
+_E4M3_MAX = 448.0
 
 
 def _config_attr(config: Any, names: tuple[str, ...], default: Any = None) -> Any:
@@ -515,6 +522,103 @@ def _log_scaling_factor(
     ratio = visible_keys.to(torch.float32) / cfg.log_scaling_n_floor
     factor = 1.0 + cfg.log_scaling_alpha * torch.log(torch.clamp(ratio, min=1.0))
     return factor if cfg.log_scaling_power == 1.0 else factor**cfg.log_scaling_power
+
+
+class _KVStats:
+    """kv_stats_dir: per attention layer, the running absolute maximum of the
+    Q, K and V an attention layer receives (K and V as written to the cache),
+    and how many values fall above E4M3's maximum or below its smallest
+    normal. tools/grugmoe_kv_scales.py turns the dumps of every worker into
+    per-layer scales for kv_scales.
+
+    Each worker writes kvstats.<host>.<pid>.json to the directory at exit and
+    every DUMP_EVERY calls, since workers can end by SIGTERM."""
+
+    DUMP_EVERY = 4800
+
+    def __init__(self, directory: str) -> None:
+        self.directory = directory
+        self.stats: dict[str, Any] = {"_calls": 0}
+        atexit.register(self.dump)
+
+    def record(self, name: str, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
+        layer = self.stats.setdefault(name, {"n": 0})
+        for kind, tensor in (("q", q), ("k", k), ("v", v)):
+            values = tensor.detach().float().abs()
+            layer[f"{kind}_absmax"] = max(
+                layer.get(f"{kind}_absmax", 0.0), values.max().item()
+            )
+            layer[f"{kind}_over448"] = layer.get(f"{kind}_over448", 0) + int(
+                (values > _E4M3_MAX).sum().item()
+            )
+            layer[f"{kind}_sub_normal"] = layer.get(f"{kind}_sub_normal", 0) + int(
+                ((values > 0) & (values < 2**-6)).sum().item()
+            )
+            layer[f"{kind}_count"] = layer.get(f"{kind}_count", 0) + values.numel()
+        layer["n"] += 1
+        self.stats["_calls"] += 1
+        if self.stats["_calls"] % self.DUMP_EVERY == 0:
+            self.dump()
+
+    def dump(self) -> None:
+        os.makedirs(self.directory, exist_ok=True)
+        path = os.path.join(
+            self.directory, f"kvstats.{socket.gethostname()}.{os.getpid()}.json"
+        )
+        with open(path + ".partial", "w") as stream:
+            json.dump(self.stats, stream)
+        os.replace(path + ".partial", path)
+
+
+_KV_STATS: _KVStats | None = None
+
+
+def _record_kv_stats(
+    directory: str, name: str, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+):
+    global _KV_STATS
+    if _KV_STATS is None:
+        _KV_STATS = _KVStats(directory)
+    _KV_STATS.record(name, q, k, v)
+
+
+def _round_like_e4m3_cache(value: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """The value an E4M3 KV cache with this scale stores and reads back."""
+    quantized = (value.float() / scale).clamp(-_E4M3_MAX, _E4M3_MAX)
+    return (quantized.to(torch.float8_e4m3fn).float() * scale).to(value.dtype)
+
+
+def _apply_kv_scales(attn: nn.Module, scales: dict[str, QKVScales]) -> bool:
+    """Set one E4M3 attention layer's Q/K/V scales from the calibration.
+
+    Returns False (unit scales kept) for layers with a non-E4M3 cache."""
+    if attn.kv_cache_dtype not in _E4M3_KV_CACHE_DTYPES:
+        return False
+    layer = scales.get(attn.layer_name)
+    if layer is None:
+        raise ValueError(f"kv_scales has no FP8 KV scales for {attn.layer_name}")
+    values = {"q": layer.q, "k": layer.k, "v": layer.v}
+    if (
+        _is_flashinfer_impl(attn.impl)
+        and not attn.impl.supports_quant_query_input
+        and any(value != 1.0 for value in values.values())
+    ):
+        raise ValueError(
+            "FlashInfer prefill with BF16 queries applies non-unit KV scales "
+            "twice; use FP8 queries or leave kv_scales unset"
+        )
+    for kind, value in values.items():
+        getattr(attn, f"_{kind}_scale").fill_(value)
+        setattr(attn, f"_{kind}_scale_float", value)
+    # Attention keeps host copies of the K and V scales only.
+    attn._k_scale_cpu.fill_(layer.k)
+    attn._v_scale_cpu.fill_(layer.v)
+    return True
+
+
+def _is_flashinfer_impl(impl: Any) -> bool:
+    # By name: importing the FlashInfer backend needs flashinfer installed.
+    return any(cls.__name__ == "FlashInferImpl" for cls in type(impl).__mro__)
 
 
 class GrugMoeGatedNorm(nn.Module):
@@ -1183,6 +1287,13 @@ class GrugMoeAttention(nn.Module):
             prefix=f"{prefix}.attn",
             attn_type=AttentionType.DECODER,
         )
+        # match_xsa_v: XSA projects along the current token's value as an
+        # E4M3 cache stores it, which attention itself reads.
+        self.match_xsa_v = (
+            cfg.serving.match_xsa_v
+            and self.attn.kv_cache_dtype in _E4M3_KV_CACHE_DTYPES
+        )
+        self.kv_stats_dir = cfg.serving.kv_stats_dir
         # fuse_dense: q|k|v|attn_gate as one weight, whose row
         # slices the four projections' weights become after loading.
         self.register_buffer("qkvg_weight", None, persistent=False)
@@ -1275,7 +1386,11 @@ class GrugMoeAttention(nn.Module):
                 * factor.to(q.dtype)[:, None, None]
             ).reshape(num_tokens, self.q_size)
 
+        if self.kv_stats_dir is not None:
+            _record_kv_stats(self.kv_stats_dir, self.attn.layer_name, q, k, v)
         attn_output = self.attn(q, k, v)
+        if self.match_xsa_v:
+            v = _round_like_e4m3_cache(v, self.attn._v_scale)
         attn_output = self.apply_xsa(hidden_states, attn_output, v, gate_logits)
         output, _ = self.o_proj(attn_output)
         return output
@@ -1824,6 +1939,9 @@ class GrugMoeForCausalLM(
         )
         self.config = self.model.config
         self.tie_word_embeddings = self.config.tie_word_embeddings
+        kv_scales = self.config.serving.kv_scales
+        # Read and checked once, before loading; applied after every load.
+        self.kv_scales = None if kv_scales is None else read_kv_scales(kv_scales)
         _log_grug_moe_runtime_info(vllm_config, self)
         if get_pp_group().is_last_rank:
             self.lm_head = ParallelLMHead(
@@ -1866,6 +1984,22 @@ class GrugMoeForCausalLM(
         """Model-level post-load hook, after the first load and every reload."""
         if self.config.serving.fuse_dense:
             self.fuse_dense_weights()
+        if self.kv_scales is not None:
+            self.apply_kv_scales(self.kv_scales)
+
+    def apply_kv_scales(self, scales: dict[str, QKVScales]) -> None:
+        """kv_scales: calibrated per-layer E4M3 Q/K/V scales.
+
+        Runs after the attention layers' own post-load processing (which
+        resets the scales to 1), so it also re-applies them after a reload.
+        Layers with a non-E4M3 cache keep unit scales; every E4M3 layer must
+        have an entry."""
+        applied = sum(
+            _apply_kv_scales(module.attn, scales)
+            for module in self.modules()
+            if isinstance(module, GrugMoeAttention)
+        )
+        logger.info_once("GrugMoE: calibrated FP8 KV scales on %d layers", applied)
 
     def fuse_dense_weights(self) -> None:
         """fuse_dense: fuse each layer's dense projections into

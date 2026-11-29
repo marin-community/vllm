@@ -132,6 +132,7 @@ class _Model(nn.Module):
     def __init__(self, cfg, dtype):
         super().__init__()
         self.config = cfg
+        self.kv_scales = None
         self.model = nn.Module()
         self.model.params_dtype = dtype
         self.model.layers = nn.ModuleList([_layer(cfg, dtype, index=1)])
