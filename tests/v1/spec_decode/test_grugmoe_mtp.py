@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU tests for the fused GrugMoE MTP head.
+"""CPU tests for the fused GrugMoE MTP head and its speculator wiring.
 
 The served path (shared-KV attention, CUDA graphs, cutlass FP8 GEMMs) needs a
 GPU. Here vLLM's attention, linear layers and FP8 ops are replaced by small
@@ -29,10 +29,13 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
+from vllm.model_executor.layers.attention import attention
 from vllm.model_executor.models import grugmoe_mtp as gm
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.transformers_utils.configs.grugmoe import GrugMoeConfig
 from vllm.transformers_utils.configs.grugmoe_mtp import GrugMoeMTPConfig
+from vllm.v1.attention.backends.flashinfer import FlashInferImpl
+from vllm.v1.worker.gpu.spec_decode.grugmoe_mtp import speculator as sp
 
 D, H, HK, HD, FF, VOCAB = 64, 4, 2, 16, 96, 100
 
@@ -428,3 +431,91 @@ def test_drafting_precision_is_bf16_or_fp8_only():
     for other in ("modelopt_fp4", "awq", "fp8_e5m2"):
         with pytest.raises(ValueError, match="drafting precision"):
             gm.drafting_precision(other)
+
+
+# The V2 speculator.
+
+
+def test_v1_model_runner_refuses_the_head(monkeypatch, head_path, target_config):
+    monkeypatch.setattr(vllm_config_module, "HAS_TRITON", False)
+    with pytest.raises(ValueError, match="V1 does not support: the GrugMoE MTP head"):
+        VllmConfig(
+            model_config=target_config,
+            speculative_config=speculative_config(head_path, target_config),
+            device_config=DeviceConfig(device="cpu"),
+        )
+
+
+def test_target_layer_checks(cpu_head):
+    def target(sliding_window=2048, num_kv_heads=HK, rope=None, kv="auto"):
+        attn = SimpleNamespace(
+            sliding_window=sliding_window, num_kv_heads=num_kv_heads, kv_cache_dtype=kv
+        )
+        return SimpleNamespace(attn=attn, rotary_emb=rope or cpu_head.model.rotary_emb)
+
+    m = cpu_head.model
+    m.attn.kv_cache_dtype = "auto"
+    check = dict(sliding_window=2048, num_kv_heads=HK, max_model_len=4096)
+    layer = "model.layers.46.self_attn.attn"
+    sp.check_target_layer(m, target(), layer, **check)
+    for bad, match in [
+        (dict(sliding_window=4096), "sliding-window"),
+        (dict(num_kv_heads=4), "KV heads"),
+        (dict(rope=nn.Identity()), "RoPE"),
+        (dict(kv="fp8"), "cache dtype"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            sp.check_target_layer(m, target(**bad), layer, **check)
+    with pytest.raises(ValueError, match="max_model_len"):
+        sp.check_target_layer(m, target(), layer, **(check | {"max_model_len": 8192}))
+
+
+class _ScaledAttention(nn.Module):
+    """vLLM Attention's scale state, with a chosen cache dtype and impl."""
+
+    def __init__(self, name, cache_dtype, impl=None, query_quant=None):
+        super().__init__()
+        self.layer_name = name
+        self.kv_cache_dtype = cache_dtype
+        self.impl = impl if impl is not None else SimpleNamespace()
+        self.query_quant = query_quant
+        attention.set_default_quant_scales(self, register_buffer=True)
+
+
+def _flashinfer_impl(quant_query: bool):
+    impl = object.__new__(FlashInferImpl)
+    impl.supports_quant_query_input = quant_query
+    return impl
+
+
+def _scaled_target(cache_dtype: str) -> _ScaledAttention:
+    target = _ScaledAttention("model.layers.46.self_attn.attn", cache_dtype)
+    for kind, value in {"q": 2.0, "k": 0.5, "v": 0.25}.items():
+        getattr(target, f"_{kind}_scale").fill_(value)
+        setattr(target, f"_{kind}_scale_float", value)
+    return target
+
+
+@pytest.mark.parametrize(
+    ("kv", "query_quant", "want"),
+    [
+        ("fp8", object(), (0.5, 0.25, 0.0625)),
+        ("fp8", None, (0.5, 0.25, 1.0)),
+        ("auto", None, (1.0, 1.0, 1.0)),
+    ],
+)
+def test_the_head_reads_the_cache_with_its_scales(kv, query_quant, want):
+    draft = _ScaledAttention("grugmoe_mtp.layers.48.attn", kv, query_quant=query_quant)
+    sp.copy_kv_scales(draft, _scaled_target(kv), 0.0625)
+    floats = (draft._k_scale_float, draft._v_scale_float, draft._q_scale_float)
+    tensors = (draft._k_scale.item(), draft._v_scale.item(), draft._q_scale.item())
+    assert floats == tensors == want
+    assert (draft._k_scale_cpu.item(), draft._v_scale_cpu.item()) == want[:2]
+
+
+def test_the_head_refuses_scales_flashinfer_would_apply_twice():
+    draft = _ScaledAttention(
+        "grugmoe_mtp.layers.48.attn", "fp8", impl=_flashinfer_impl(False)
+    )
+    with pytest.raises(ValueError, match="BF16 queries"):
+        sp.copy_kv_scales(draft, _scaled_target("fp8"), 0.0625)
