@@ -3,7 +3,7 @@
 """Correctness-first GPU and TPU implementation of Marin GrugMoE."""
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import islice
 from typing import Any
 
@@ -69,6 +69,7 @@ from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionMetadata
 
+from .grugmoe_serving import GrugMoeServingConfig
 from .interfaces import (
     EagleModelMixin,
     HasInnerState,
@@ -245,6 +246,7 @@ class GrugMoeRuntimeConfig:
     tie_word_embeddings: bool = False
     rope_theta: float = 10000.0
     rope_parameters: dict[str, Any] | None = None
+    serving: GrugMoeServingConfig = GrugMoeServingConfig()
 
     @classmethod
     def from_hf_config(cls, config: Any) -> "GrugMoeRuntimeConfig":
@@ -977,6 +979,15 @@ class GrugMoeAttention(nn.Module):
         self.kv_size = cfg.num_kv_heads * self.head_dim
         self.use_rope = use_rope
         self.logical_kv_heads = cfg.logical_kv_heads(is_global=is_global)
+        # K/V heads per token in the KV cache. The stock layout repeats a
+        # layer's logical heads to num_kv_heads; global_kv_native stores the
+        # logical heads themselves. Query head i reads logical head
+        # i // (num_heads // logical_kv_heads) either way.
+        self.cache_kv_heads = (
+            self.logical_kv_heads
+            if cfg.serving.global_kv_native
+            else cfg.num_kv_heads
+        )
         self.qk_mult_scale = qk_mult_scale
         self.log_scaling = is_global and cfg.log_scaling_n_floor is not None
 
@@ -1049,7 +1060,7 @@ class GrugMoeAttention(nn.Module):
             cfg.num_heads,
             self.head_dim,
             self.head_dim**-0.5,
-            num_kv_heads=cfg.num_kv_heads,
+            num_kv_heads=self.cache_kv_heads,
             cache_config=cache_config,
             quant_config=quant_config,
             per_layer_sliding_window=sliding_window,
@@ -1065,7 +1076,7 @@ class GrugMoeAttention(nn.Module):
     ) -> torch.Tensor:
         num_tokens = hidden_states.shape[0]
         value_heads = value_states.view(
-            num_tokens, self.cfg.num_kv_heads, self.head_dim
+            num_tokens, self.cache_kv_heads, self.head_dim
         )
         aligned_value = _align_kv_heads(value_heads, self.cfg.num_heads)
         attn_heads = attn_output.view(num_tokens, self.cfg.num_heads, self.head_dim)
@@ -1094,12 +1105,16 @@ class GrugMoeAttention(nn.Module):
         k = k.view(num_tokens, self.cfg.num_kv_heads, self.head_dim)
         v = v.view(num_tokens, self.cfg.num_kv_heads, self.head_dim)
         if self.logical_kv_heads != self.cfg.num_kv_heads:
-            k = _align_kv_heads(k[:, : self.logical_kv_heads], self.cfg.num_kv_heads)
-            v = _align_kv_heads(v[:, : self.logical_kv_heads], self.cfg.num_kv_heads)
+            k = k[:, : self.logical_kv_heads]
+            v = v[:, : self.logical_kv_heads]
+            if self.cache_kv_heads != self.logical_kv_heads:
+                k = _align_kv_heads(k, self.cache_kv_heads)
+                v = _align_kv_heads(v, self.cache_kv_heads)
         k = _rms_norm(k)
         q = q.reshape(num_tokens, self.q_size)
-        k = k.reshape(num_tokens, self.kv_size)
-        v = v.reshape(num_tokens, self.kv_size)
+        cache_kv_size = self.cache_kv_heads * self.head_dim
+        k = k.reshape(num_tokens, cache_kv_size)
+        v = v.reshape(num_tokens, cache_kv_size)
         if self.use_rope:
             q, k = self.rotary_emb(positions, q, k)
         q = q * self.cfg.qk_mult * self.qk_mult_scale
@@ -1244,7 +1259,10 @@ class GrugMoeModel(nn.Module, EagleModelMixin):
         hf_config = getattr(vllm_config.model_config, "hf_text_config", None)
         if hf_config is None:
             hf_config = vllm_config.model_config.hf_config
-        self.config = GrugMoeRuntimeConfig.from_hf_config(hf_config)
+        self.config = replace(
+            GrugMoeRuntimeConfig.from_hf_config(hf_config),
+            serving=GrugMoeServingConfig.from_vllm_config(vllm_config),
+        )
         if not self.config.disable_pko:
             raise NotImplementedError(
                 "GrugMoE does not support Partial Key Offset; export a checkpoint "
@@ -1546,16 +1564,13 @@ class GrugMoeForCausalLM(
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         _raise_for_unsupported_modes(vllm_config)
-        hf_config = getattr(vllm_config.model_config, "hf_text_config", None)
-        if hf_config is None:
-            hf_config = vllm_config.model_config.hf_config
-        self.config = GrugMoeRuntimeConfig.from_hf_config(hf_config)
-        self.tie_word_embeddings = self.config.tie_word_embeddings
         self.quant_config = vllm_config.quant_config
         self.model = GrugMoeModel(
             vllm_config=vllm_config,
             prefix=maybe_prefix(prefix, "model"),
         )
+        self.config = self.model.config
+        self.tie_word_embeddings = self.config.tie_word_embeddings
         _log_grug_moe_runtime_info(vllm_config, self)
         if get_pp_group().is_last_rank:
             self.lm_head = ParallelLMHead(
