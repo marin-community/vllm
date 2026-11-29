@@ -214,5 +214,11 @@ include = [
     "vllm/model_executor/model_loader/reload/layerwise.py",
     "tests/model_executor/model_loader/test_reload.py",
     "tests/reasoning/test_grug_reasoning_parser.py",
+    "vllm/v1/core/kv_keep.py",
+    "vllm/v1/kv_offload/cpu/memfd_region.py",
+    "vllm/v1/engine/dp_session_affinity.py",
+    "tests/v1/core/test_kv_cache_keep.py",
+    "tests/v1/kv_offload/cpu/test_shared_offload_region_memfd.py",
+    "tests/v1/engine/test_dp_session_affinity.py",
     "infra/**",
 ]
