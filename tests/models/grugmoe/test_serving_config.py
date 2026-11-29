@@ -15,6 +15,8 @@ LEVERS = {
     "global_kv_native": {"global_kv_native": True},
     "fuse_dense": {"fuse_dense": True},
     "router_bf16": {"fuse_dense": True, "router_bf16": True},
+    "fuse_route": {"fuse_route": True},
+    "fuse_sconv": {"fuse_sconv": True},
 }
 
 

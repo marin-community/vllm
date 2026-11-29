@@ -70,6 +70,8 @@ from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionMetadata
 
+# Importing grugmoe_kernels also registers vllm::grug_moe_route.
+from . import grugmoe_kernels
 from .grugmoe_serving import GrugMoeServingConfig
 from .interfaces import (
     EagleModelMixin,
@@ -604,9 +606,18 @@ class GrugMoeRouter(BaseRouter):
         top_k: int,
         global_num_experts: int,
         bias: torch.Tensor,
+        fuse_route: bool = False,
     ) -> None:
         super().__init__(top_k=top_k, global_num_experts=global_num_experts)
         self.bias = bias
+        # fuse_route: route in one Triton kernel on CUDA.
+        self.fused = fuse_route
+        if fuse_route and global_num_experts > grugmoe_kernels.GRUG_ROUTE_MAX_EXPERTS:
+            logger.warning_once(
+                "GrugMoE fuse_route supports at most %d experts; ignoring it",
+                grugmoe_kernels.GRUG_ROUTE_MAX_EXPERTS,
+            )
+            self.fused = False
 
     @property
     def routing_method_type(self) -> RoutingMethodType:
@@ -621,6 +632,10 @@ class GrugMoeRouter(BaseRouter):
         input_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         del input_ids
+        if self.fused and router_logits.is_cuda:
+            return self._compute_routing_fused(
+                hidden_states, router_logits, indices_type
+            )
         padding = _get_padding_mask(hidden_states.shape[0])
         if padding is not None:
             # Tensor-wide FP8 scales must not include stale graph padding.
@@ -642,6 +657,30 @@ class GrugMoeRouter(BaseRouter):
             topk_weights.masked_fill_(padding[:, None], 0)
         # Keep valid IDs so the native expert kernel writes padding scratch rows.
         topk_ids = selected.to(torch.int32 if indices_type is None else indices_type)
+        return topk_weights, topk_ids
+
+    def _compute_routing_fused(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        indices_type: torch.dtype | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The routing above in one kernel; cutoff ties go to the lowest
+        expert index."""
+        padding = _get_padding_mask(hidden_states.shape[0])
+        if padding is not None:
+            # Tensor-wide FP8 scales must not include stale graph padding.
+            hidden_states.masked_fill_(padding[:, None], 0)
+        topk_weights, topk_ids = torch.ops.vllm.grug_moe_route(
+            router_logits,
+            self.bias,
+            padding,
+            self.top_k,
+            _ROUTER_COMBINE_WEIGHT_SUM,
+            _ROUTER_COMBINE_WEIGHT_EPS,
+        )
+        if indices_type is not None and indices_type != torch.int32:
+            topk_ids = topk_ids.to(indices_type)
         return topk_weights, topk_ids
 
 
@@ -719,6 +758,7 @@ class GrugMoeMLP(nn.Module):
             top_k=cfg.num_experts_per_token,
             global_num_experts=cfg.num_experts,
             bias=self.router.bias,
+            fuse_route=cfg.serving.fuse_route,
         )
         self.latent_down_proj = (
             ReplicatedLinear(
@@ -853,6 +893,7 @@ class GrugMoeShortConv(MambaBase, nn.Module):
         params_dtype: torch.dtype,
         cache_config: CacheConfig | None,
         prefix: str,
+        null_block_passthrough: bool = False,
     ) -> None:
         super().__init__()
         self.dim = dim
@@ -861,6 +902,11 @@ class GrugMoeShortConv(MambaBase, nn.Module):
         self.cache_config = cache_config
         self.prefix = prefix
         self.num_spec = get_current_vllm_config().num_speculative_tokens
+        # fuse_sconv: decode writes padded rows through in the kernel
+        # instead of pre-copying every row into the output.
+        self.null_block_passthrough = (
+            null_block_passthrough and current_platform.is_cuda_alike()
+        )
         # Marin exports [lag, channel], with lag zero being the current token.
         self.weight = nn.Parameter(
             torch.empty(kernel_size, dim, dtype=params_dtype),
@@ -948,7 +994,15 @@ class GrugMoeShortConv(MambaBase, nn.Module):
             assert attn_metadata.state_indices_tensor_d is not None
             # The kernel skips null rows, which still reach FP8 activation scaling.
             decode_output = output[:num_decodes]
-            decode_output.copy_(decode)
+            passthrough = {}
+            if (
+                self.null_block_passthrough
+                and attn_metadata.num_accepted_tokens is None
+            ):
+                # The kernel writes those rows through itself.
+                passthrough = {"null_block_passthrough": True}
+            else:
+                decode_output.copy_(decode)
             causal_conv1d_update(
                 decode.contiguous(),
                 conv_state,
@@ -964,6 +1018,7 @@ class GrugMoeShortConv(MambaBase, nn.Module):
                 ),
                 max_query_len=1 + self.num_spec,
                 out=decode_output,
+                **passthrough,
             )
         if num_actual_tokens < output.shape[0]:
             output[num_actual_tokens:].zero_()
@@ -1103,6 +1158,7 @@ class GrugMoeAttention(nn.Module):
                 params_dtype,
                 cache_config,
                 prefix=f"{prefix}.sconv_k",
+                null_block_passthrough=cfg.serving.fuse_sconv,
             )
             if cfg.is_hero and cfg.sconv and "k" in cfg.sconv_sites
             else None
@@ -1304,6 +1360,7 @@ class GrugMoeDecoderLayer(nn.Module):
                 params_dtype,
                 cache_config,
                 prefix=f"{prefix}.sconv_attn",
+                null_block_passthrough=cfg.serving.fuse_sconv,
             )
             if cfg.is_hero and cfg.sconv and "attn" in cfg.sconv_sites
             else None
@@ -1315,6 +1372,7 @@ class GrugMoeDecoderLayer(nn.Module):
                 params_dtype,
                 cache_config,
                 prefix=f"{prefix}.sconv_mlp",
+                null_block_passthrough=cfg.serving.fuse_sconv,
             )
             if cfg.is_hero and cfg.sconv and "mlp" in cfg.sconv_sites
             else None

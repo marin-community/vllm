@@ -37,6 +37,16 @@ class GrugMoeServingConfig:
     rounded to BF16 after. The QB bias and top-k stay in FP32. Changes the
     router dot's numerics."""
 
+    fuse_route: StrictBool = False
+    """On CUDA: run the QB router (biased top-k, normalized sigmoid weights)
+    in one Triton kernel. Exact ties at the top-k cutoff go to the lowest
+    expert index, where torch.topk may pick another tied expert."""
+
+    fuse_sconv: StrictBool = False
+    """On CUDA: ShortConv decode without speculative decoding lets
+    causal_conv1d_update write padded rows through instead of copying the
+    whole input into the output first. Exact."""
+
     @model_validator(mode="after")
     def _check_dependencies(self) -> "GrugMoeServingConfig":
         if self.router_bf16 and not self.fuse_dense:
