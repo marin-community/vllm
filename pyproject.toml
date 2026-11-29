@@ -214,5 +214,11 @@ include = [
     "vllm/model_executor/model_loader/reload/layerwise.py",
     "tests/model_executor/model_loader/test_reload.py",
     "tests/reasoning/test_grug_reasoning_parser.py",
+    "vllm/model_executor/models/grugmoe_serving.py",
+    "vllm/model_executor/models/grugmoe_kernels.py",
+    "vllm/model_executor/layers/quantization/online/nvfp4_weight_scales.py",
+    "tools/grugmoe_kv_scales.py",
+    "tests/models/grugmoe/**",
+    "tests/quantization/test_online_nvfp4_grugmoe.py",
     "infra/**",
 ]
