@@ -71,6 +71,7 @@ from vllm.config import (
 from vllm.config.cache import (
     CacheDType,
     KVOffloadingBackend,
+    KVOffloadingMemory,
     MambaCacheMode,
     MambaDType,
     PrefixCachingHashAlgo,
@@ -807,6 +808,7 @@ class EngineArgs:
 
     kv_offloading_size: float | None = CacheConfig.kv_offloading_size
     kv_offloading_backend: KVOffloadingBackend = CacheConfig.kv_offloading_backend
+    kv_offloading_memory: KVOffloadingMemory = CacheConfig.kv_offloading_memory
     tokens_only: bool = False
 
     shutdown_timeout: int = 0
@@ -1363,6 +1365,9 @@ class EngineArgs:
         )
         cache_group.add_argument(
             "--kv-offloading-backend", **cache_kwargs["kv_offloading_backend"]
+        )
+        cache_group.add_argument(
+            "--kv-offloading-memory", **cache_kwargs["kv_offloading_memory"]
         )
 
         # Model weight offload related configs
@@ -2162,6 +2167,7 @@ class EngineArgs:
             use_replayssm=self.use_replayssm,
             kv_offloading_size=self.kv_offloading_size,
             kv_offloading_backend=self.kv_offloading_backend,
+            kv_offloading_memory=self.kv_offloading_memory,
         )
 
         if resolved_cache_dtype.startswith("turboquant_"):

@@ -62,6 +62,7 @@ MambaDType = Literal["auto", "float32", "float16", "bfloat16"]
 MambaCacheMode = Literal["all", "align", "none"]
 PrefixCachingHashAlgo = Literal["sha256", "sha256_cbor", "xxhash", "xxhash_cbor"]
 KVOffloadingBackend = Literal["native", "lmcache"]
+KVOffloadingMemory = Literal["shm", "memfd"]
 
 
 @config
@@ -266,6 +267,16 @@ class CacheConfig:
     'native' (vLLM native CPU offloading), 'lmcache'.
     KV offloading is only activated when kv_offloading_size is set."""
 
+    kv_offloading_memory: KVOffloadingMemory = "shm"
+    """Memory backing the native CPU offloading tier. 'shm' maps a file in
+    /dev/shm, which container and batch-job wrappers often cap below the memory
+    the process may use. 'memfd' maps an anonymous memfd instead: the same
+    shared memory, charged to the process's memory cgroup but not bounded by the
+    /dev/shm mount, checked against MemAvailable and the cgroup v2 headroom. A
+    memfd cannot be shared between processes, so 'memfd' supports engines with
+    one worker (TP=PP=1) and the CPU offloading spec only, not the tiering
+    spec."""
+
     def compute_hash(self) -> str:
         """
         WARNING: Whenever a new field is added to this config,
@@ -293,6 +304,7 @@ class CacheConfig:
             "keep_sliding_window_prompt_end",
             "mamba_keep_prompt_end",
             "keep_reply_end",
+            "kv_offloading_memory",
             "mamba_page_size_padded",
             "skip_page_size_padded",
             "user_specified_block_size",
@@ -352,6 +364,17 @@ class CacheConfig:
             raise ValueError(
                 "keep_reply_end requires enable_prefix_caching, "
                 "keep_sliding_window_prompt_end and mamba_keep_prompt_end."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_kv_offloading_memory(self) -> "CacheConfig":
+        if self.kv_offloading_memory == "memfd" and (
+            self.kv_offloading_size is None or self.kv_offloading_backend != "native"
+        ):
+            raise ValueError(
+                "kv_offloading_memory='memfd' requires kv_offloading_size and "
+                "kv_offloading_backend='native'."
             )
         return self
 
