@@ -60,6 +60,7 @@ MTPModelTypes = Literal[
     "hy_v3_mtp",
     "hy_v4_mtp",
     "gemma4_mtp",
+    "grug_moe_mtp",
     "inkling_mtp",
     "glm5_next_mtp",
 ]
