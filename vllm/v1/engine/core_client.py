@@ -50,6 +50,7 @@ from vllm.v1.engine import (
 )
 from vllm.v1.engine.coordinator import DPCoordinator
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
+from vllm.v1.engine.dp_session_affinity import SessionEngines
 from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.engine.tensor_ipc import TensorIpcSender
 from vllm.v1.engine.utils import (
@@ -1526,6 +1527,12 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         # Exact per-engine count of this client's unfinished requests.
         self.engine_inflight: Counter[EngineIdentity] = Counter()
 
+        self.session_engines: SessionEngines | None = (
+            SessionEngines()
+            if vllm_config.parallel_config.data_parallel_session_affinity
+            else None
+        )
+
         super().__init__(
             vllm_config,
             executor_class,
@@ -1545,11 +1552,16 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
 
     def get_core_engine_for_request(self, request: EngineCoreRequest) -> EngineIdentity:
         # Engines are in rank order.
-        if (eng_index := request.data_parallel_rank) is None and (
-            eng_index := get_late_interaction_engine_index(
-                request.pooling_params, len(self.core_engines)
+        if (
+            (eng_index := request.data_parallel_rank) is None
+            and (
+                eng_index := get_late_interaction_engine_index(
+                    request.pooling_params, len(self.core_engines)
+                )
             )
-        ) is None:
+            is None
+            and (eng_index := self._session_engine_index(request.session_id)) is None
+        ):
             current_counts = self.lb_engines
             # TODO use P2C alg for larger DP sizes
             num_engines = len(current_counts)
@@ -1589,12 +1601,19 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             # fixed tie-break bias without affecting load-aware decisions when
             # scores actually differ.
             self.eng_start_index = (self.eng_start_index + 1) % num_engines
+            if self.session_engines is not None:
+                self.session_engines.remember(request.session_id, eng_index)
 
         chosen_engine = self.core_engines[eng_index]
         # Record which engine is chosen for this request, to handle aborts.
         self.reqs_in_flight[request.request_id] = chosen_engine
         self.engine_inflight[chosen_engine] += 1
         return chosen_engine
+
+    def _session_engine_index(self, session_id: str | None) -> int | None:
+        if self.session_engines is None:
+            return None
+        return self.session_engines.engine_index(session_id, len(self.core_engines))
 
     async def call_utility_async(self, method: str, *args) -> Any:
         # Only the result from the first engine is returned.

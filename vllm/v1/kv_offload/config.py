@@ -32,6 +32,8 @@ class OffloadingCacheConfig:
     tokens_per_hash: int
     # Blocks coalesced into one offload chunk.
     blocks_per_chunk: int
+    # Back the CPU region with a memfd instead of a /dev/shm file.
+    use_memfd: bool = False
 
 
 @dataclass(frozen=True)

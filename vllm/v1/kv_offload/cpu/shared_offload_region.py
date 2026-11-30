@@ -15,6 +15,7 @@ from vllm.distributed.device_communicators.shm_broadcast import (
 )
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.v1.kv_offload.cpu.memfd_region import check_memfd_free_space, memfd_create
 
 logger = init_logger(__name__)
 
@@ -83,6 +84,9 @@ class SharedOffloadRegion:
 
     Creator-only population pre-faults the entire region before the barrier
     and requires that barrier to keep joiners from using unpopulated pages.
+
+    With ``use_memfd``, the region is an anonymous memfd instead, which only
+    the creating worker maps (see ``memfd_region.py``).
     """
 
     BLOCK_SIZE_ALIGNMENT: int = mmap.PAGESIZE
@@ -98,6 +102,7 @@ class SharedOffloadRegion:
         *,
         creator_memory_check: Callable[[int], None] | None = None,
         populate_only_on_creator: bool = False,
+        use_memfd: bool = False,
     ) -> None:
         if populate_only_on_creator and barrier is None:
             raise ValueError("Creator-only population requires a barrier.")
@@ -118,8 +123,12 @@ class SharedOffloadRegion:
             self._worker_area_end = (rank + 1) * cpu_page_size
         try:
             try:
-                self.fd: int | None = os.open(
-                    self.mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
+                self.fd: int | None = (
+                    memfd_create(os.path.basename(self.mmap_path))
+                    if use_memfd
+                    else os.open(
+                        self.mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
+                    )
                 )
             except FileExistsError:
                 # Joiner path — another worker won O_EXCL. Reopen and wait
@@ -131,17 +140,25 @@ class SharedOffloadRegion:
                 # Creator path. We won O_EXCL, so we own the file: any
                 # failure here must clean up so concurrent joiners don't
                 # land on a 0-byte stub and spin in _wait_for_file_size
-                # for the full 30 s timeout.
-                self._creator = True
+                # for the full 30 s timeout. A memfd has no name to unlink.
+                self._creator = not use_memfd
                 if creator_memory_check is not None:
                     creator_memory_check(self.total_size_bytes)
-                check_shm_free_space(self.total_size_bytes)
+                if use_memfd:
+                    check_memfd_free_space(self.total_size_bytes)
+                else:
+                    check_shm_free_space(self.total_size_bytes)
                 os.ftruncate(self.fd, self.total_size_bytes)
-                logger.info(
-                    "Created mmap file %s (%.2f GB)",
-                    self.mmap_path,
-                    self.total_size_bytes / 1e9,
-                )
+                if use_memfd:
+                    logger.info(
+                        "Created memfd region (%.2f GB)", self.total_size_bytes / 1e9
+                    )
+                else:
+                    logger.info(
+                        "Created mmap file %s (%.2f GB)",
+                        self.mmap_path,
+                        self.total_size_bytes / 1e9,
+                    )
 
             self.mmap_obj: mmap.mmap | None = mmap.mmap(
                 self.fd,
@@ -150,7 +167,7 @@ class SharedOffloadRegion:
                 prot=mmap.PROT_READ | mmap.PROT_WRITE,
             )
 
-            if populate_only_on_creator and self._creator:
+            if populate_only_on_creator and (self._creator or use_memfd):
                 populate_write_fn = _get_populate_write_fn(self.mmap_obj)
                 populate_write_fn(self.mmap_obj, 0, self.total_size_bytes)
         except Exception:

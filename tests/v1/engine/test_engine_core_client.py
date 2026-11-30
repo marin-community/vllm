@@ -208,6 +208,7 @@ def _make_dplb_client(num_engines: int = 3, client_count: int = 1) -> DPLBAsyncM
     client.client_count = client_count
     client.reqs_in_flight = {}
     client.engine_inflight = Counter()
+    client.session_engines = None
     client.core_engines = [bytes([i, 0]) for i in range(num_engines)]
     client.lb_engines = [[0, 0, 0.0] for _ in range(num_engines)]
     client.eng_start_index = 0
