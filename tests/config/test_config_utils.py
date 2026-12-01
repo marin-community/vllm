@@ -306,13 +306,15 @@ print(hash_factors(envs.compile_factors()))
 def test_compile_cache_key_follows_cuda_toolkit_contents(tmp_path, monkeypatch):
     inputs = ("bin/nvcc", "bin/nvcc.profile", "include/cuda.h", "lib/libcudart.so")
 
-    def compile_hash(directory, changed_file=None):
+    def compile_hash(directory, changed_file=None, lib64_target=None):
         cuda_home = tmp_path / directory
         for name in inputs:
             file = cuda_home / name
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text("modified" if name == changed_file else name)
-        (cuda_home / "lib64").symlink_to(cuda_home / "lib", target_is_directory=True)
+        (cuda_home / "lib64").symlink_to(
+            lib64_target or cuda_home / "lib", target_is_directory=True
+        )
         monkeypatch.setenv("CUDA_HOME", str(cuda_home))
         return hash_factors(get_compile_env_factors())
 
@@ -320,3 +322,6 @@ def test_compile_cache_key_follows_cuda_toolkit_contents(tmp_path, monkeypatch):
     assert original == compile_hash("relocated")
     for index, name in enumerate(inputs):
         assert original != compile_hash(f"modified-{index}", name)
+    assert original != compile_hash(
+        "external-link", lib64_target=tmp_path / "original" / "lib"
+    )

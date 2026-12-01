@@ -31,7 +31,7 @@ _CUDA_TOOLKIT_INPUT_DIRS = {"bin", "include", "lib", "lib64", "nvvm", "targets"}
 
 @functools.lru_cache(maxsize=1)
 def _cuda_toolkit_digest(cuda_home: str) -> str | None:
-    """Fingerprint a self-contained CUDA toolkit once per worker."""
+    """Hash a self-contained toolkit once per worker, or use its path on None."""
     try:
         toolkit = Path(cuda_home).resolve(strict=True)
         if not all((toolkit / "bin" / name).is_file() for name in ("nvcc", "nvcc.profile")):
@@ -42,10 +42,13 @@ def _cuda_toolkit_digest(cuda_home: str) -> str | None:
             path = pending.pop()
             name = path.relative_to(toolkit).as_posix()
             if path.is_symlink():
-                target = path.resolve(strict=True).relative_to(toolkit)
-                if not target.parts or target.parts[0] not in _CUDA_TOOLKIT_INPUT_DIRS:
+                target = path.resolve(strict=True)
+                if not any(
+                    target.is_relative_to(toolkit / directory)
+                    for directory in _CUDA_TOOLKIT_INPUT_DIRS
+                ):
                     return None
-                files[name] = ("symlink", target.as_posix())
+                files[name] = ("symlink", target.relative_to(toolkit).as_posix())
             elif path.is_dir():
                 pending.extend(path.iterdir())
             elif path.is_file():
@@ -57,7 +60,7 @@ def _cuda_toolkit_digest(cuda_home: str) -> str | None:
             else:
                 return None
         return hash_factors(files)
-    except (OSError, RuntimeError, ValueError) as exc:
+    except (OSError, RuntimeError) as exc:
         logger.debug("Could not fingerprint CUDA toolkit at %s: %s", cuda_home, exc)
         return None
 
