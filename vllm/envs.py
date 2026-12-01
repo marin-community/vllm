@@ -2256,7 +2256,7 @@ def validate_environ(hard_fail: bool) -> None:
 
 
 def _cuda_toolkit_compile_factor(cuda_home: str) -> str | tuple[str, str]:
-    """Identify the CUDA toolkit installed by NVIDIA wheels."""
+    """Return the NVIDIA wheel digest or the configured path if unavailable."""
     if not cuda_home:
         return cuda_home
 
@@ -2267,8 +2267,15 @@ def _cuda_toolkit_compile_factor(cuda_home: str) -> str | tuple[str, str]:
         site_packages = toolkit.parent.parent
         prefix = toolkit.relative_to(site_packages)
         file_hashes: dict[str, str] = {}
-        for record in site_packages.glob("nvidia_*.dist-info/RECORD"):
-            for file in Distribution.at(record.parent).files or ():
+        for dist_info in site_packages.glob("nvidia_*.dist-info"):
+            try:
+                files = Distribution.at(dist_info).files
+            except ValueError as exc:
+                logger.debug("Invalid NVIDIA wheel metadata in %s: %s", dist_info, exc)
+                return cuda_home
+            if files is None:
+                return cuda_home
+            for file in files:
                 if not file.is_relative_to(prefix):
                     continue
                 if file.hash is None:
@@ -2278,7 +2285,8 @@ def _cuda_toolkit_compile_factor(cuda_home: str) -> str | tuple[str, str]:
                 if file_hashes.get(name, digest) != digest:
                     return cuda_home
                 file_hashes[name] = digest
-    except (OSError, RuntimeError, ValueError):
+    except (OSError, RuntimeError) as exc:
+        logger.debug("Could not read CUDA toolkit metadata for %s: %s", cuda_home, exc)
         return cuda_home
 
     if "bin/nvcc" not in file_hashes:
