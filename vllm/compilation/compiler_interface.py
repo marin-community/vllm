@@ -2,12 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
 import copy
-import functools
-import hashlib
 import os
 from collections.abc import Callable
 from contextlib import ExitStack
-from pathlib import Path
 from typing import Any, Literal
 from unittest.mock import patch
 
@@ -18,62 +15,13 @@ import torch.fx as fx
 import vllm.envs as envs
 from vllm.compilation.counter import compilation_counter
 from vllm.config import VllmConfig
-from vllm.config.utils import Range, hash_factors
+from vllm.config.utils import Range
 from vllm.env_override import _apply_constrain_to_fx_strides_patch
 from vllm.logger import init_logger
 from vllm.utils.hashing import safe_hash
 from vllm.utils.torch_utils import is_torch_equal_or_newer
 
 logger = init_logger(__name__)
-
-_CUDA_TOOLKIT_INPUT_DIRS = {"bin", "include", "lib", "lib64", "nvvm", "targets"}
-
-
-@functools.lru_cache(maxsize=1)
-def _cuda_toolkit_digest(cuda_home: str) -> str | None:
-    """Hash a self-contained toolkit once per worker, or use its path on None."""
-    try:
-        toolkit = Path(cuda_home).resolve(strict=True)
-        if not all((toolkit / "bin" / name).is_file() for name in ("nvcc", "nvcc.profile")):
-            return None
-        pending = [p for p in toolkit.iterdir() if p.name in _CUDA_TOOLKIT_INPUT_DIRS]
-        files: dict[str, object] = {}
-        while pending:
-            path = pending.pop()
-            name = path.relative_to(toolkit).as_posix()
-            if path.is_symlink():
-                target = path.resolve(strict=True)
-                if not any(
-                    target.is_relative_to(toolkit / directory)
-                    for directory in _CUDA_TOOLKIT_INPUT_DIRS
-                ):
-                    return None
-                files[name] = ("symlink", target.relative_to(toolkit).as_posix())
-            elif path.is_dir():
-                pending.extend(path.iterdir())
-            elif path.is_file():
-                digest = hashlib.sha256()
-                with path.open("rb") as stream:
-                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                        digest.update(chunk)
-                files[name] = digest.hexdigest()
-            else:
-                return None
-        return hash_factors(files)
-    except (OSError, RuntimeError) as exc:
-        logger.debug("Could not fingerprint CUDA toolkit at %s: %s", cuda_home, exc)
-        return None
-
-
-def get_compile_env_factors() -> dict[str, object]:
-    """Return the environment inputs shared by the JIT and AOT caches."""
-    factors = envs.compile_factors()
-    cuda_home = os.environ.get("CUDA_HOME")
-    if not cuda_home or envs.VLLM_DISABLE_COMPILE_CACHE:
-        return factors
-    if (digest := _cuda_toolkit_digest(cuda_home)) is not None:
-        factors["CUDA_HOME"] = ("toolkit", digest)
-    return factors
 
 
 class CompilerInterface:
