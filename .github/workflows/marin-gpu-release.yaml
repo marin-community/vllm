@@ -153,9 +153,12 @@ jobs:
           project_id: hai-gcp-models
 
       - name: Install the Iris client
+        # Install marin-iris, not marin-core: current marin-core needs an unpublished package, so uv
+        # falls back to a build the controller rejects as too old. httpx<1 keeps --prerelease allow
+        # from pulling an httpx 1.0 dev build, which breaks the iris CLI.
         run: |
-          uv tool install --prerelease allow marin-core
-          echo "$(uv tool dir)/marin-core/bin" >> "$GITHUB_PATH"
+          uv tool install --prerelease allow --with 'httpx<1' marin-iris
+          echo "$(uv tool dir)/marin-iris/bin" >> "$GITHUB_PATH"
 
       - name: Qualify the public pair
         id: iris
