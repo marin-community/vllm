@@ -69,7 +69,9 @@ def get_compile_env_factors() -> dict[str, object]:
     """Return the environment inputs shared by the JIT and AOT caches."""
     factors = envs.compile_factors()
     cuda_home = os.environ.get("CUDA_HOME")
-    if cuda_home and (digest := _cuda_toolkit_digest(cuda_home)) is not None:
+    if not cuda_home or envs.VLLM_DISABLE_COMPILE_CACHE:
+        return factors
+    if (digest := _cuda_toolkit_digest(cuda_home)) is not None:
         factors["CUDA_HOME"] = ("toolkit", digest)
     return factors
 

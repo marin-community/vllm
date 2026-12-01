@@ -304,6 +304,7 @@ print(hash_factors(envs.compile_factors()))
 
 
 def test_compile_cache_key_follows_cuda_toolkit_contents(tmp_path, monkeypatch):
+    monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "0")
     inputs = ("bin/nvcc", "bin/nvcc.profile", "include/cuda.h", "lib/libcudart.so")
 
     def compile_hash(directory, changed_file=None, lib64_target=None):
