@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from base64 import urlsafe_b64encode
 from dataclasses import dataclass
 from enum import Enum
+from hashlib import sha256
 
 import pytest
 
+from vllm import envs
 from vllm.config.cache import CacheConfig
 from vllm.config.scheduler import SchedulerConfig
 from vllm.config.utils import get_hash_factors, hash_factors, normalize_value
@@ -300,3 +303,24 @@ print(hash_factors(envs.compile_factors()))
         "HOME relocation changed the compile-cache env hash - a "
         "location-only derived var is leaking into the key"
     )
+
+
+def test_compile_cache_key_uses_cuda_toolkit_wheel_contents(tmp_path, monkeypatch):
+    def compile_hash(directory, compiler):
+        site_packages = tmp_path / directory / "site-packages"
+        cuda_home = site_packages / "nvidia" / "cu13"
+        nvcc = cuda_home / "bin" / "nvcc"
+        nvcc.parent.mkdir(parents=True)
+        nvcc.write_bytes(compiler)
+        dist_info = site_packages / "nvidia_cuda_nvcc-13.2.86.dist-info"
+        dist_info.mkdir()
+        digest = urlsafe_b64encode(sha256(compiler).digest()).decode().rstrip("=")
+        (dist_info / "RECORD").write_text(
+            f"nvidia/cu13/bin/nvcc,sha256={digest},{len(compiler)}\n"
+        )
+        monkeypatch.setenv("CUDA_HOME", str(cuda_home))
+        return hash_factors(envs.compile_factors())
+
+    original = compile_hash("original", b"compiler A")
+    assert original == compile_hash("relocated", b"compiler A")
+    assert original != compile_hash("different", b"compiler B")
