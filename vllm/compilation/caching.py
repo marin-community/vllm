@@ -17,7 +17,10 @@ from torch.utils import _pytree as pytree
 
 import vllm.envs as envs
 from vllm.compilation.codegen import compile_execution_fn
-from vllm.compilation.compiler_interface import get_inductor_factors
+from vllm.compilation.compiler_interface import (
+    get_compile_env_factors,
+    get_inductor_factors,
+)
 from vllm.compilation.counter import compilation_counter
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.utils import hash_factors
@@ -574,7 +577,7 @@ def aot_compile_hash_factors(vllm_config: VllmConfig) -> list[str]:
     factors = []
     # 0. factors come from the env, for example, The values of
     # VLLM_PP_LAYER_PARTITION will affect the computation graph.
-    env_hash = hash_factors(envs.compile_factors())
+    env_hash = hash_factors(get_compile_env_factors())
     factors.append(env_hash)
 
     # 1. factors come from the vllm_config (it mainly summarizes how the

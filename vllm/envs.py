@@ -9,9 +9,6 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Callable
-from hashlib import sha256
-from importlib.metadata import Distribution
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -2255,42 +2252,6 @@ def validate_environ(hard_fail: bool) -> None:
                 logger.warning("Unknown vLLM environment variable detected: %s", env)
 
 
-def _cuda_toolkit_compile_factor(cuda_home: str) -> str | tuple[str, str]:
-    """Return the NVIDIA wheel digest or the configured path if unavailable."""
-    try:
-        toolkit = Path(cuda_home).resolve()
-        if toolkit.parent.name != "nvidia" or not (toolkit / "bin/nvcc").is_file():
-            return cuda_home
-        site_packages = toolkit.parent.parent
-        prefix = toolkit.relative_to(site_packages)
-        file_hashes: dict[str, str] = {}
-        for dist_info in site_packages.glob("nvidia_*.dist-info"):
-            try:
-                files = Distribution.at(dist_info).files
-            except ValueError as exc:
-                logger.debug("Invalid NVIDIA wheel metadata in %s: %s", dist_info, exc)
-                return cuda_home
-            if files is None:
-                return cuda_home
-            for file in files:
-                if not file.is_relative_to(prefix):
-                    continue
-                if file.hash is None:
-                    return cuda_home
-                name = file.relative_to(prefix).as_posix()
-                digest = f"{file.hash.mode}={file.hash.value}"
-                if file_hashes.get(name, digest) != digest:
-                    return cuda_home
-                file_hashes[name] = digest
-    except (OSError, RuntimeError) as exc:
-        logger.debug("Could not read CUDA toolkit metadata for %s: %s", cuda_home, exc)
-        return cuda_home
-
-    if "bin/nvcc" not in file_hashes:
-        return cuda_home
-    return ("wheel", sha256(json.dumps(file_hashes, sort_keys=True).encode()).hexdigest())
-
-
 def compile_factors() -> dict[str, object]:
     """Return env vars used for torch.compile cache keys.
 
@@ -2400,8 +2361,6 @@ def compile_factors() -> dict[str, object]:
             )
             continue
 
-        if factor == "CUDA_HOME" and raw:
-            raw = _cuda_toolkit_compile_factor(raw)
         factors[factor] = normalize_value(raw)
 
     ray_noset_env_vars = [

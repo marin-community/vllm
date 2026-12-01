@@ -42,6 +42,7 @@ from .compiler_interface import (
     EagerAdaptor,
     InductorAdaptor,
     InductorStandaloneAdaptor,
+    get_compile_env_factors,
     is_compile_cache_enabled,
 )
 from .counter import compilation_counter
@@ -1028,7 +1029,7 @@ class VllmBackend:
 
         # Minimal hashing here with existing utilities, reused below.
 
-        env_factors = envs.compile_factors()
+        env_factors = get_compile_env_factors()
         env_hash = hash_factors(env_factors)
         # Compute config/compiler/code hashes once and reuse
         config_hash = vllm_config.compute_hash()
