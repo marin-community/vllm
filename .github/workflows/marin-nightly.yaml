@@ -102,12 +102,12 @@ jobs:
           project_id: hai-gcp-models
 
       - name: Install the Iris client
-        # marin-core depends on marin-iris, but uv only symlinks the named package's own
-        # scripts, so the tool's bin dir goes on PATH to make `iris` resolve. This floor
-        # carries --include for test files excluded from bundles by default (marin#10286).
+        # Install the CLI directly so marin-core's training dependencies cannot force an
+        # older client. The version floor includes --include support (marin#10286).
+        # httpx<1 keeps --prerelease allow from selecting an incompatible 1.0 dev build.
         run: |
-          uv tool install --prerelease allow "marin-core>=0.2.206.dev39408141072"
-          echo "$(uv tool dir)/marin-core/bin" >> "$GITHUB_PATH"
+          uv tool install --prerelease allow --with 'httpx<1' 'marin-iris>=0.2.206.dev39408141072'
+          echo "$(uv tool dir)/marin-iris/bin" >> "$GITHUB_PATH"
 
       - name: Serve and gate on one H100
         id: iris
