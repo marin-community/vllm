@@ -299,8 +299,13 @@ def finalize_layerwise_processing(model: torch.nn.Module, model_config: ModelCon
     LOADING_LAYERS.clear()
 
 
-def finalize_layerwise_reload(*args, **kwargs):
-    finalize_layerwise_processing(*args, **kwargs)
+def finalize_layerwise_reload(model: torch.nn.Module, model_config: ModelConfig):
+    finalize_layerwise_processing(model, model_config)
+    # The model-level post-load hook, as after the first load (see
+    # model_loader.utils.process_weights_after_loading): a model refreshes
+    # tensors it derives from several layers' weights here.
+    if hasattr(model, "process_weights_after_loading"):
+        model.process_weights_after_loading()
 
 
 def _finalize_attention_layer(
