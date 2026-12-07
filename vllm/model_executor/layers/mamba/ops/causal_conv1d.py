@@ -804,6 +804,7 @@ def _causal_conv1d_update_kernel(
     HAS_NULL_BLOCK: tl.constexpr,
     BLOCK_N: tl.constexpr,
     launch_pdl: tl.constexpr,
+    NULL_BLOCK_PASSTHROUGH: tl.constexpr = False,
 ):
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
@@ -834,6 +835,24 @@ def _causal_conv1d_update_kernel(
     if HAS_NULL_BLOCK:  # noqa
         if conv_states_input_coord == null_block_id:
             # not processing as this is not the actual sequence
+            if NULL_BLOCK_PASSTHROUGH:
+                # Write x through, so the caller need not pre-copy every row
+                # to keep padded rows of `out` defined (non-varlen only).
+                for t in tl.static_range(seqlen):
+                    tl.store(
+                        o_ptr
+                        + idx_seq * stride_o_seq
+                        + t * stride_o_token
+                        + idx_feats * stride_o_dim,
+                        tl.load(
+                            x_ptr
+                            + idx_seq * stride_x_seq
+                            + t * stride_x_token
+                            + idx_feats * stride_x_dim,
+                            mask=idx_feats < dim,
+                        ),
+                        mask=idx_feats < dim,
+                    )
             if launch_pdl:
                 tl.extra.cuda.gdc_launch_dependents()
             return
@@ -1108,6 +1127,7 @@ def causal_conv1d_update(
     initial_state_idx: torch.Tensor | None = None,
     validate_data=False,
     out: torch.Tensor | None = None,
+    null_block_passthrough: bool = False,
 ):
     """
     x: Input tensor which can take the following shapes:
@@ -1147,7 +1167,16 @@ def causal_conv1d_update(
             indices 0 and 3
     out: optional output tensor with the same shape as `x`. When omitted,
         the input is overwritten.
+    null_block_passthrough: write `x` to `out` for rows whose state index is
+        null_block_id, instead of leaving them untouched. Not with varlen
+        inputs (query_start_loc).
     """
+    if null_block_passthrough and (
+        query_start_loc is not None or null_block_id is None
+    ):
+        raise ValueError(
+            "null_block_passthrough needs a null_block_id and non-varlen inputs"
+        )
     if validate_data:
         assert null_block_id is not None
         assert x.stride(1) == 1
@@ -1273,6 +1302,7 @@ def causal_conv1d_update(
         HAS_NULL_BLOCK=null_block_id is not None,
         BLOCK_N=256,
         launch_pdl=current_platform.is_arch_support_pdl(),
+        NULL_BLOCK_PASSTHROUGH=null_block_passthrough,
     )
     if unsqueeze:
         out = out.squeeze(-1)
