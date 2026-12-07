@@ -169,12 +169,19 @@ class CPUOffloadingSpec(OffloadingSpec):
         # num_chunks == 0 would size the region to zero bytes, which cannot be
         # mmap'd; fall back to the tensor path (empty tensors) as before.
         if self._uses_shared_region() and self.num_chunks > 0:
+            world_size = self.config.parallel.world_size
+            use_memfd = self.config.cache.use_memfd
+            if use_memfd and world_size != 1:
+                # Every worker would create its own private memfd region.
+                raise ValueError(
+                    'kv_offloading_memory="memfd" supports engines with one '
+                    f"worker (TP=PP=1) only, got {world_size} workers."
+                )
             # Replicated layout puts all ranks on slot 0 (single MLA copy);
             # otherwise each rank takes its own slot by physical device index.
             if self.replicated_layout:
                 rank = 0
             else:
-                world_size = self.config.parallel.world_size
                 rank = torch.accelerator.current_device_index() % world_size
             mmap_region = SharedOffloadRegion(
                 engine_id=self.config.engine_id,
@@ -183,6 +190,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                 kv_bytes_per_chunk=self.kv_bytes_per_chunk,
                 cpu_page_size=self.cpu_page_size_per_worker,
                 barrier=_all_workers_barrier,
+                use_memfd=use_memfd,
             )
         try:
             return CPUOffloadingWorker(

@@ -15,6 +15,7 @@ from vllm.v1.core.kv_cache_coordinator import (
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy
+from vllm.v1.core.kv_keep import kv_cache_keep
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -149,6 +150,9 @@ class KVCacheManager:
         metrics_collector: KVCacheMetricsCollector | None = None,
         watermark: float = 0.0,
         enable_mamba_fine_grained_prefix_cache: bool = False,
+        keep_sliding_window_prompt_end: bool = False,
+        mamba_keep_prompt_end: bool = False,
+        keep_reply_end: bool = False,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap
@@ -196,6 +200,14 @@ class KVCacheManager:
             for manager in self.coordinator.single_type_managers:
                 if isinstance(manager, MambaManager):
                     manager.fine_grained_prefix_cache = True
+        # Opt-in multi-turn retention; None (the stock path) when every keep is off.
+        self.coordinator.kv_keep = kv_cache_keep(
+            self.coordinator.single_type_managers,
+            enable_caching=self.enable_caching,
+            sliding_window_prompt_end=keep_sliding_window_prompt_end,
+            mamba_prompt_end=mamba_keep_prompt_end,
+            reply_end=keep_reply_end,
+        )
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
         self.retained_hit_group_ids = tuple(
@@ -608,6 +620,8 @@ class KVCacheManager:
         Args:
             request: The request to free the blocks.
         """
+        if self.coordinator.kv_keep is not None:
+            self.coordinator.kv_keep.before_free(request)
         self.coordinator.free(request.request_id)
 
     def remove_skipped_blocks(
@@ -640,6 +654,8 @@ class KVCacheManager:
         Returns:
             The request's blocks in allocation order.
         """
+        if self.coordinator.kv_keep is not None:
+            self.coordinator.kv_keep.before_free(request)
         return self.coordinator.pop_blocks_for_free(request.request_id)
 
     def evict_blocks(self, block_ids: set[int]) -> None:

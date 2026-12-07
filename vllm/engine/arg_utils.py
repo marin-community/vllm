@@ -71,6 +71,7 @@ from vllm.config import (
 from vllm.config.cache import (
     CacheDType,
     KVOffloadingBackend,
+    KVOffloadingMemory,
     MambaCacheMode,
     MambaDType,
     PrefixCachingHashAlgo,
@@ -530,6 +531,7 @@ class EngineArgs:
     data_parallel_hybrid_lb: bool = False
     data_parallel_external_lb: bool = False
     data_parallel_multi_port_external_lb: bool = False
+    data_parallel_session_affinity: bool = ParallelConfig.data_parallel_session_affinity
     data_parallel_backend: DataParallelBackend = ParallelConfig.data_parallel_backend
     enable_expert_parallel: bool = ParallelConfig.enable_expert_parallel
     enable_batch_sharded_sampling: bool | None = (
@@ -765,10 +767,13 @@ class EngineArgs:
     mamba_ssm_cache_dtype: MambaDType = CacheConfig.mamba_ssm_cache_dtype
     mamba_block_size: int | None = get_field(CacheConfig, "mamba_block_size")
     prefix_match_unit: int | None = get_field(CacheConfig, "prefix_match_unit")
+    keep_sliding_window_prompt_end: bool = CacheConfig.keep_sliding_window_prompt_end
+    keep_reply_end: bool = CacheConfig.keep_reply_end
     mamba_cache_mode: MambaCacheMode = CacheConfig.mamba_cache_mode
     enable_mamba_fine_grained_prefix_cache: bool = (
         CacheConfig.enable_mamba_fine_grained_prefix_cache
     )
+    mamba_keep_prompt_end: bool = CacheConfig.mamba_keep_prompt_end
     replayssm_buffer_len: int = CacheConfig.replayssm_buffer_len
     use_replayssm: bool = CacheConfig.use_replayssm
 
@@ -804,6 +809,7 @@ class EngineArgs:
 
     kv_offloading_size: float | None = CacheConfig.kv_offloading_size
     kv_offloading_backend: KVOffloadingBackend = CacheConfig.kv_offloading_backend
+    kv_offloading_memory: KVOffloadingMemory = CacheConfig.kv_offloading_memory
     tokens_only: bool = False
 
     shutdown_timeout: int = 0
@@ -1206,6 +1212,10 @@ class EngineArgs:
             **parallel_kwargs["data_parallel_external_lb"],
         )
         parallel_group.add_argument(
+            "--data-parallel-session-affinity",
+            **parallel_kwargs["data_parallel_session_affinity"],
+        )
+        parallel_group.add_argument(
             "--data-parallel-multi-port-external-lb",
             "-dpm",
             action="store_true",
@@ -1322,6 +1332,11 @@ class EngineArgs:
             "--kv-cache-dtype-skip-layers", **cache_kwargs["kv_cache_dtype_skip_layers"]
         )
         cache_group.add_argument(
+            "--keep-sliding-window-prompt-end",
+            **cache_kwargs["keep_sliding_window_prompt_end"],
+        )
+        cache_group.add_argument("--keep-reply-end", **cache_kwargs["keep_reply_end"])
+        cache_group.add_argument(
             "--kv-sharing-fast-prefill", **cache_kwargs["kv_sharing_fast_prefill"]
         )
         cache_group.add_argument(
@@ -1344,6 +1359,9 @@ class EngineArgs:
             **cache_kwargs["enable_mamba_fine_grained_prefix_cache"],
         )
         cache_group.add_argument(
+            "--mamba-keep-prompt-end", **cache_kwargs["mamba_keep_prompt_end"]
+        )
+        cache_group.add_argument(
             "--replayssm-buffer-len", **cache_kwargs["replayssm_buffer_len"]
         )
         cache_group.add_argument("--use-replayssm", **cache_kwargs["use_replayssm"])
@@ -1352,6 +1370,9 @@ class EngineArgs:
         )
         cache_group.add_argument(
             "--kv-offloading-backend", **cache_kwargs["kv_offloading_backend"]
+        )
+        cache_group.add_argument(
+            "--kv-offloading-memory", **cache_kwargs["kv_offloading_memory"]
         )
 
         # Model weight offload related configs
@@ -2135,6 +2156,8 @@ class EngineArgs:
             prefix_caching_hash_algo=self.prefix_caching_hash_algo,
             prefix_cache_retention_interval=self.prefix_cache_retention_interval,
             kv_cache_dtype_skip_layers=self.kv_cache_dtype_skip_layers,
+            keep_sliding_window_prompt_end=self.keep_sliding_window_prompt_end,
+            keep_reply_end=self.keep_reply_end,
             kv_sharing_fast_prefill=self.kv_sharing_fast_prefill,
             mamba_cache_dtype=self.mamba_cache_dtype,
             mamba_ssm_cache_dtype=self.mamba_ssm_cache_dtype,
@@ -2144,10 +2167,12 @@ class EngineArgs:
             enable_mamba_fine_grained_prefix_cache=(
                 self.enable_mamba_fine_grained_prefix_cache
             ),
+            mamba_keep_prompt_end=self.mamba_keep_prompt_end,
             replayssm_buffer_len=self.replayssm_buffer_len,
             use_replayssm=self.use_replayssm,
             kv_offloading_size=self.kv_offloading_size,
             kv_offloading_backend=self.kv_offloading_backend,
+            kv_offloading_memory=self.kv_offloading_memory,
         )
 
         if resolved_cache_dtype.startswith("turboquant_"):
@@ -2387,6 +2412,7 @@ class EngineArgs:
             data_parallel_rpc_port=data_parallel_rpc_port,
             data_parallel_backend=self.data_parallel_backend,
             data_parallel_hybrid_lb=self.data_parallel_hybrid_lb,
+            data_parallel_session_affinity=self.data_parallel_session_affinity,
             is_moe_model=model_config.is_moe,
             enable_expert_parallel=self.enable_expert_parallel,
             enable_batch_sharded_sampling=self.enable_batch_sharded_sampling,

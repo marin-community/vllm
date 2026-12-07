@@ -255,6 +255,7 @@ def build_offloading_config(
         cache=OffloadingCacheConfig(
             tokens_per_hash=tokens_per_hash,
             blocks_per_chunk=blocks_per_chunk,
+            use_memfd=vllm_config.cache_config.kv_offloading_memory == "memfd",
         ),
         parallel=OffloadingParallelConfig(
             rank=parallel_config.rank,

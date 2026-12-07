@@ -252,6 +252,12 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         return metrics
 
     def __init__(self, config: OffloadingConfig):
+        if config.cache.use_memfd:
+            # The scheduler and the workers open the region separately.
+            raise ValueError(
+                'kv_offloading_memory="memfd" supports the CPU offloading spec '
+                "only, not TieringOffloadingSpec."
+            )
         super().__init__(config)
         # Redeclare for mypy: parent sets this but `--follow-imports skip` hides it
         self._manager: OffloadingManager | None = None

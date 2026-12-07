@@ -162,6 +162,16 @@ class ParallelConfig:
     between local data parallel ranks, but an external LB balances
     between vLLM nodes/replicas. Set explicitly in conjunction with
     --data-parallel-start-rank."""
+    data_parallel_session_affinity: bool = False
+    """With internal DP load balancing, send every request of a session to the
+    engine its first request went to, and a new session to the least-loaded
+    engine, so a multi-turn conversation keeps hitting the prefix cache of one
+    engine. The session is the request's `session_id` (the `X-Session-ID`
+    header or `vllm_xargs.session_id`); requests without one are balanced by
+    load as before. An explicit `X-data-parallel-rank` still wins and leaves
+    the mapping alone. Each API server process keeps its own bounded LRU map,
+    so with `--api-server-count` > 1 a session that reaches two API server
+    processes can land on two engines."""
     is_moe_model: bool | None = None
     """Whether the deployed model is MoE (if known)."""
     enable_expert_parallel: bool = False
@@ -810,6 +820,7 @@ class ParallelConfig:
             "data_parallel_backend",
             "data_parallel_external_lb",
             "data_parallel_hybrid_lb",
+            "data_parallel_session_affinity",
             "data_parallel_master_ip",
             "data_parallel_master_port",
             "_data_parallel_master_port_list",
