@@ -756,7 +756,13 @@ class OpenAIServingChat(GenerateBaseServing):
                         # finish_reason is:
                         # "tool_calls" for "auto" or "required" tool calls,
                         # and "stop" for named tool calls.
-                        if tools_streamed[i] and not tool_choice_function_name:
+                        # On refresh, use upstream's resolver in both chat paths.
+                        # https://github.com/vllm-project/vllm/pull/59324
+                        if (
+                            tools_streamed[i]
+                            and not tool_choice_function_name
+                            and output.finish_reason != "repetition"
+                        ):
                             finish_reason_ = "tool_calls"
                         else:
                             finish_reason_ = (
@@ -1085,7 +1091,7 @@ class OpenAIServingChat(GenerateBaseServing):
                 message=message,
                 logprobs=logprobs,
                 finish_reason="tool_calls"
-                if is_finish_reason_tool_calls
+                if is_finish_reason_tool_calls and output.finish_reason != "repetition"
                 else output.finish_reason
                 if output.finish_reason
                 else "stop",
