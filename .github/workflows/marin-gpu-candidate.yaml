@@ -402,8 +402,8 @@ jobs:
 
       - name: Install the Iris client
         run: |
-          uv tool install --prerelease allow "marin-core>=0.2.46.dev202607131620"
-          echo "$(uv tool dir)/marin-core/bin" >> "$GITHUB_PATH"
+          uv tool install --prerelease allow --with 'httpx<1' 'marin-iris>=0.2.206.dev39408141072'
+          echo "$(uv tool dir)/marin-iris/bin" >> "$GITHUB_PATH"
 
       - name: Locate this run's wheel artifact
         env:
