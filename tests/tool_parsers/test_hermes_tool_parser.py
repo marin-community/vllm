@@ -389,6 +389,34 @@ def test_hermes_parser_non_streaming_tool_call_invalid_json(
     assert not tool_call.tools_called
 
 
+def test_hermes_parser_non_streaming_keeps_valid_calls_beside_a_malformed_one(
+    qwen_tokenizer: TokenizerLike,
+    any_chat_request: ChatCompletionRequest,
+) -> None:
+    text = """Checking.<tool_call>
+{"name": "read", "arguments": {"path": "a.py"}}
+</tool_call>
+<tool_call>
+{"name": "bash", "arguments": {"arguments": {"command": "ls"}}
+</tool_call>
+<tool_call>
+{"name": "bash", "arguments": {"command": "pwd"}}
+</tool_call>"""
+    tool_call = Hermes2ProToolParser(qwen_tokenizer).extract_tool_calls(
+        model_output=text,
+        request=any_chat_request,
+    )
+
+    assert tool_call.tools_called
+    assert [
+        (call.function.name, call.function.arguments) for call in tool_call.tool_calls
+    ] == [
+        ("read", '{"path": "a.py"}'),
+        ("bash", '{"command": "pwd"}'),
+    ]
+    assert tool_call.content == "Checking."
+
+
 def test_hermes_streaming_content_and_tool_call_in_single_chunk(
     qwen_tokenizer: TokenizerLike,
     any_chat_request: ChatCompletionRequest,
