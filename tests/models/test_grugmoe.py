@@ -745,21 +745,17 @@ def _minimal_vllm_config_for_mode_check(
     quantization_method=None,
     is_checkpoint_fp8_serialized=False,
 ):
-    quant_config = (
-        None
-        if quantization_method is None
-        else (
-            OnlineQuantizationConfig(
-                QuantizationConfigArgs(moe=quantization_method.removeprefix("online:"))
-            )
-            if quantization_method.startswith("online:")
-            else (
-                Fp8Config(is_checkpoint_fp8_serialized=is_checkpoint_fp8_serialized)
-                if quantization_method == "fp8"
-                else SimpleNamespace(get_name=lambda: quantization_method)
-            )
+    if quantization_method is None:
+        quant_config = None
+    elif quantization_method == "fp8":
+        quant_config = Fp8Config(
+            is_checkpoint_fp8_serialized=is_checkpoint_fp8_serialized
         )
-    )
+    elif quantization_method.startswith("online:"):
+        scheme = quantization_method.removeprefix("online:")
+        quant_config = OnlineQuantizationConfig(QuantizationConfigArgs(moe=scheme))
+    else:
+        quant_config = SimpleNamespace(get_name=lambda: quantization_method)
     return SimpleNamespace(
         parallel_config=SimpleNamespace(tensor_parallel_size=tensor_parallel_size),
         model_config=None,
@@ -790,6 +786,7 @@ def test_grug_moe_preserves_gpu_tensor_parallel_restriction(monkeypatch):
 @pytest.mark.parametrize(
     ("is_tpu", "quantization_method", "serialized", "supported"),
     [
+        (False, None, False, True),
         (True, "unquantized", False, True),
         (True, "fp8", False, False),
         (False, "unquantized", False, False),
@@ -820,6 +817,23 @@ def test_grug_moe_quantization_platform_support(
     else:
         with pytest.raises(NotImplementedError, match="supports only online FP8"):
             _raise_for_unsupported_modes(fake_config)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"moe": "fp8_per_tensor", "linear": "fp8_per_block"},
+        {"moe": {"weight": "fp8_per_tensor_static", "activation": "fp8_per_token"}},
+        {"targets": {"*.experts": "fp8_per_tensor"}},
+    ],
+)
+def test_grug_moe_rejects_unsupported_online_options(monkeypatch, options):
+    config = _minimal_vllm_config_for_mode_check()
+    config.quant_config = OnlineQuantizationConfig(QuantizationConfigArgs(**options))
+    _patch_grug_parallel_runtime(monkeypatch, config, is_tpu=False)
+
+    with pytest.raises(NotImplementedError, match="supports only online FP8"):
+        _raise_for_unsupported_modes(config)
 
 
 def test_grug_gated_norm_matches_reference_math():
@@ -1832,6 +1846,7 @@ def test_hero_online_quantization_preserves_latent_and_shared_outputs(
             actual = actual + shared
 
     assert quantized["mlp"].router.weight.dtype == torch.float32
+    assert quantized["mlp"].router.bias.dtype == torch.float32
     fp8_weights = [
         quantized["mlp"].experts.routed_experts.w13_weight,
         quantized["mlp"].experts.routed_experts.w2_weight,
