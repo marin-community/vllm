@@ -26,6 +26,7 @@ from vllm.config import (
 from vllm.config.kernel import IrOpPriorityConfig, KernelConfig
 from vllm.config.model import ModelConfig
 from vllm.config.parallel import ParallelConfig
+from vllm.config.quantization import QuantizationConfigArgs
 from vllm.distributed import cleanup_dist_env_and_memory
 from vllm.distributed.parallel_state import (
     init_distributed_environment,
@@ -37,6 +38,9 @@ from vllm.model_executor.layers.fused_moe import FusedMoEFactory
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+from vllm.model_executor.layers.quantization.online.base import (
+    OnlineQuantizationConfig,
+)
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
 from vllm.model_executor.model_loader.reload.meta import materialize_layer
@@ -742,15 +746,17 @@ def _minimal_vllm_config_for_mode_check(
     quantization_method=None,
     is_checkpoint_fp8_serialized=False,
 ):
-    quant_config = (
-        None
-        if quantization_method is None
-        else (
-            Fp8Config(is_checkpoint_fp8_serialized=is_checkpoint_fp8_serialized)
-            if quantization_method == "fp8"
-            else SimpleNamespace(get_name=lambda: quantization_method)
+    if quantization_method is None:
+        quant_config = None
+    elif quantization_method == "fp8":
+        quant_config = Fp8Config(
+            is_checkpoint_fp8_serialized=is_checkpoint_fp8_serialized
         )
-    )
+    elif quantization_method.startswith("online:"):
+        scheme = quantization_method.removeprefix("online:")
+        quant_config = OnlineQuantizationConfig(QuantizationConfigArgs(moe=scheme))
+    else:
+        quant_config = SimpleNamespace(get_name=lambda: quantization_method)
     return SimpleNamespace(
         parallel_config=SimpleNamespace(tensor_parallel_size=tensor_parallel_size),
         model_config=None,
@@ -768,6 +774,7 @@ def _patch_grug_parallel_runtime(monkeypatch, fake_config, *, is_tpu):
         "vllm.model_executor.models.grugmoe.current_platform.is_tpu",
         lambda: is_tpu,
     )
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: not is_tpu)
 
 
 def test_grug_moe_preserves_gpu_tensor_parallel_restriction(monkeypatch):
@@ -781,11 +788,16 @@ def test_grug_moe_preserves_gpu_tensor_parallel_restriction(monkeypatch):
 @pytest.mark.parametrize(
     ("is_tpu", "quantization_method", "serialized", "supported"),
     [
+        (False, None, False, True),
         (True, "unquantized", False, True),
         (True, "fp8", False, False),
         (False, "unquantized", False, False),
         (False, "fp8", False, True),
         (False, "fp8", True, False),
+        (False, "online:fp8_per_tensor", False, True),
+        (False, "online:fp8_per_block", False, False),
+        (False, "online:fp8_per_channel", False, False),
+        (True, "online:fp8_per_tensor", False, False),
     ],
 )
 def test_grug_moe_quantization_platform_support(
@@ -807,6 +819,34 @@ def test_grug_moe_quantization_platform_support(
     else:
         with pytest.raises(NotImplementedError, match="supports only online FP8"):
             _raise_for_unsupported_modes(fake_config)
+
+
+def test_grug_moe_rejects_online_fp8_on_torch_reference_path(monkeypatch):
+    config = _minimal_vllm_config_for_mode_check(
+        quantization_method="online:fp8_per_tensor"
+    )
+    _patch_grug_parallel_runtime(monkeypatch, config, is_tpu=False)
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: False)
+
+    with pytest.raises(NotImplementedError, match="supports only online FP8"):
+        _raise_for_unsupported_modes(config)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"moe": "fp8_per_tensor", "linear": "fp8_per_block"},
+        {"moe": {"weight": "fp8_per_tensor_static", "activation": "fp8_per_token"}},
+        {"targets": {"*.experts": "fp8_per_tensor"}},
+    ],
+)
+def test_grug_moe_rejects_unsupported_online_options(monkeypatch, options):
+    config = _minimal_vllm_config_for_mode_check()
+    config.quant_config = OnlineQuantizationConfig(QuantizationConfigArgs(**options))
+    _patch_grug_parallel_runtime(monkeypatch, config, is_tpu=False)
+
+    with pytest.raises(NotImplementedError, match="supports only online FP8"):
+        _raise_for_unsupported_modes(config)
 
 
 def test_grug_gated_norm_matches_reference_math():
@@ -1734,7 +1774,8 @@ def test_grug_moe_cuda_accepts_bf16_expert_weights(hero_profile):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_grug_moe_online_fp8_loading_matches_vllm(monkeypatch):
+@pytest.mark.parametrize("selective", [False, True])
+def test_grug_moe_online_fp8_loading_matches_vllm(monkeypatch, selective):
     cfg = replace(
         _tiny_config(),
         hidden_dim=64,
@@ -1752,7 +1793,11 @@ def test_grug_moe_online_fp8_loading_matches_vllm(monkeypatch):
         quantized = GrugMoeMLP(
             cfg,
             params_dtype=torch.bfloat16,
-            quant_config=Fp8Config(),
+            quant_config=(
+                OnlineQuantizationConfig(QuantizationConfigArgs(moe="fp8_per_tensor"))
+                if selective
+                else Fp8Config()
+            ),
             prefix="model.layers.0.mlp",
         )
         # Direct vLLM weights bypass Grug's checkpoint mapping.
@@ -1791,6 +1836,14 @@ def test_grug_moe_online_fp8_loading_matches_vllm(monkeypatch):
             )
         experts.quant_method.process_weights_after_loading(experts)
 
+    loaded = quantized.experts.routed_experts
+    for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
+        actual_weight, expected_weight = getattr(loaded, name), getattr(experts, name)
+        assert actual_weight.dtype == expected_weight.dtype
+        torch.testing.assert_close(
+            actual_weight.float(), expected_weight.float(), rtol=0, atol=0
+        )
+
     x = torch.linspace(-0.6, 0.7, 3 * cfg.hidden_dim, device="cuda").reshape(
         3, cfg.hidden_dim
     ).to(torch.bfloat16)
@@ -1824,7 +1877,10 @@ def test_grug_moe_online_fp8_loading_matches_vllm(monkeypatch):
     reason="requires CUDA with FP8 support",
 )
 @pytest.mark.parametrize("num_tokens", [1, 7])
-def test_hero_online_fp8_latent_and_shared_experts_match_bf16(num_tokens, monkeypatch):
+@pytest.mark.parametrize("configuration", ["legacy", "online", "routed-experts-only"])
+def test_hero_online_quantization_preserves_latent_and_shared_outputs(
+    num_tokens, configuration, monkeypatch
+):
     cfg = replace(
         _tiny_hero_config(),
         hidden_dim=128,
@@ -1839,7 +1895,17 @@ def test_hero_online_fp8_latent_and_shared_experts_match_bf16(num_tokens, monkey
     modules = []
     # Online loaders record the construction device and materialize weights there.
     with torch.device("cuda"), set_default_torch_dtype(torch.bfloat16):
-        for profile, quant_config in (("reference", None), ("fp8", Fp8Config())):
+        selected_config = (
+            Fp8Config()
+            if configuration == "legacy"
+            else OnlineQuantizationConfig(
+                QuantizationConfigArgs(
+                    moe="fp8_per_tensor",
+                    linear="fp8_per_tensor" if configuration == "online" else None,
+                )
+            )
+        )
+        for profile, quant_config in (("reference", None), ("fp8", selected_config)):
             modules.append(
                 nn.ModuleDict(
                     {
@@ -1935,17 +2001,26 @@ def test_hero_online_fp8_latent_and_shared_experts_match_bf16(num_tokens, monkey
             actual = actual + shared
 
     assert quantized["mlp"].router.weight.dtype == torch.float32
+    assert quantized["mlp"].router.bias.dtype == torch.float32
     fp8_weights = [
-        quantized["mlp"].latent_down_proj.weight,
-        quantized["mlp"].latent_up_proj.weight,
         quantized["mlp"].experts.routed_experts.w13_weight,
         quantized["mlp"].experts.routed_experts.w2_weight,
     ]
+    projection_weights = [
+        quantized["mlp"].latent_down_proj.weight,
+        quantized["mlp"].latent_up_proj.weight,
+    ]
     for expert in quantized["shared_experts"]:
-        fp8_weights.extend(
+        projection_weights.extend(
             (expert.gate_proj.weight, expert.up_proj.weight, expert.down_proj.weight)
         )
     assert all(weight.dtype == torch.float8_e4m3fn for weight in fp8_weights)
+    projection_dtype = (
+        torch.bfloat16
+        if configuration == "routed-experts-only"
+        else torch.float8_e4m3fn
+    )
+    assert all(weight.dtype == projection_dtype for weight in projection_weights)
     torch.testing.assert_close(actual.float(), expected.float(), atol=5e-2, rtol=5e-2)
 
 
