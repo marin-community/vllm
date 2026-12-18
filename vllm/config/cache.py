@@ -62,6 +62,7 @@ MambaDType = Literal["auto", "float32", "float16", "bfloat16"]
 MambaCacheMode = Literal["all", "align", "none"]
 PrefixCachingHashAlgo = Literal["sha256", "sha256_cbor", "xxhash", "xxhash_cbor"]
 KVOffloadingBackend = Literal["native", "lmcache"]
+KVOffloadingMemory = Literal["shm", "memfd"]
 
 
 @config
@@ -152,6 +153,21 @@ class CacheConfig:
     retain periodic checkpoints at the specified interval, which must be a
     multiple of the scheduler block size. ``None`` retains checkpoints densely.
     Applies only to sliding-window and Mamba cache groups."""
+    keep_sliding_window_prompt_end: bool = False
+    """Keep each sliding-window layer's blocks of the window that ends at the
+    prompt end until the request finishes, instead of freeing them once decode
+    moves past them, so the next turn of a multi-turn conversation can hit its
+    whole previous prompt after a reply longer than the window. Exact: it
+    changes which blocks are reused, not the computation. Only takes effect with
+    prefix caching."""
+    keep_reply_end: bool = False
+    """Also keep the Mamba "align" state and the sliding-window tail at the end
+    of each reply, hashed once when the request's blocks are freed (finish,
+    abort or preemption), so the next turn hits its previous prompt and reply
+    when the client resends the reply as the same token ids. Nothing is hashed
+    during decode. Requires prefix caching, `keep_sliding_window_prompt_end`
+    and `mamba_keep_prompt_end`. Exact: it changes which blocks are reused, not
+    the computation."""
     kv_cache_dtype_skip_layers: list[str] = field(default_factory=list)
     """Layer patterns to skip KV cache quantization. Accepts layer indices
     (e.g., '0', '2', '4') or attention type names (e.g., 'sliding_window')."""
@@ -190,6 +206,12 @@ class CacheConfig:
     prompt tail. Off by default; only takes effect with `mamba_cache_mode`
     "align", EAGLE on the Mamba group, and a prefix match unit smaller than the
     Mamba block size."""
+    mamba_keep_prompt_end: bool = False
+    """In Mamba "align" mode, hold the hashed state blocks in the last 128
+    tokens of the prompt until the request finishes, instead of freeing them as
+    decode advances, so the next turn of a multi-turn conversation can hit its
+    whole previous prompt. Exact: it changes which blocks are reused, not the
+    computation. Only takes effect with prefix caching."""
     replayssm_buffer_len: int = Field(default=16, gt=0)
     """ReplaySSM logical history length B for Mamba2. Triton uses B physical
     rows and FlashInfer uses B+1. Kimi-K3 speculative decode does not use B.
@@ -245,6 +267,16 @@ class CacheConfig:
     'native' (vLLM native CPU offloading), 'lmcache'.
     KV offloading is only activated when kv_offloading_size is set."""
 
+    kv_offloading_memory: KVOffloadingMemory = "shm"
+    """Memory backing the native CPU offloading tier. 'shm' maps a file in
+    /dev/shm, which container and batch-job wrappers often cap below the memory
+    the process may use. 'memfd' maps an anonymous memfd instead: the same
+    shared memory, charged to the process's memory cgroup but not bounded by the
+    /dev/shm mount, checked against MemAvailable and the cgroup v2 headroom. A
+    memfd cannot be shared between processes, so 'memfd' supports engines with
+    one worker (TP=PP=1) and the CPU offloading spec only, not the tiering
+    spec."""
+
     def compute_hash(self) -> str:
         """
         WARNING: Whenever a new field is added to this config,
@@ -269,6 +301,10 @@ class CacheConfig:
             # Prefix-caching implementation detail (doesn't affect compiled graph).
             "prefix_match_unit",
             "enable_mamba_fine_grained_prefix_cache",
+            "keep_sliding_window_prompt_end",
+            "mamba_keep_prompt_end",
+            "keep_reply_end",
+            "kv_offloading_memory",
             "mamba_page_size_padded",
             "skip_page_size_padded",
             "user_specified_block_size",
@@ -316,6 +352,30 @@ class CacheConfig:
             self.user_specified_block_size = True
         if self.mamba_block_size is not None:
             self.user_specified_mamba_block_size = True
+        return self
+
+    @model_validator(mode="after")
+    def _validate_keep_reply_end(self) -> "CacheConfig":
+        if self.keep_reply_end and not (
+            self.enable_prefix_caching
+            and self.keep_sliding_window_prompt_end
+            and self.mamba_keep_prompt_end
+        ):
+            raise ValueError(
+                "keep_reply_end requires enable_prefix_caching, "
+                "keep_sliding_window_prompt_end and mamba_keep_prompt_end."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_kv_offloading_memory(self) -> "CacheConfig":
+        if self.kv_offloading_memory == "memfd" and (
+            self.kv_offloading_size is None or self.kv_offloading_backend != "native"
+        ):
+            raise ValueError(
+                "kv_offloading_memory='memfd' requires kv_offloading_size and "
+                "kv_offloading_backend='native'."
+            )
         return self
 
     @field_validator("mamba_cache_mode", mode="after")
