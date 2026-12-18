@@ -1353,6 +1353,9 @@ def _is_supported_online_fp8(quant_config: QuantizationConfig) -> bool:
         return not quant_config.is_checkpoint_fp8_serialized
     if not isinstance(quant_config, OnlineQuantizationConfig):
         return False
+    # The torch reference path reads raw weights without applying FP8 scales.
+    if not current_platform.is_cuda_alike():
+        return False
     args = quant_config.args
     return args.targets is None and all(
         spec is None

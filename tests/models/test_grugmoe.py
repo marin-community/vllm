@@ -773,6 +773,7 @@ def _patch_grug_parallel_runtime(monkeypatch, fake_config, *, is_tpu):
         "vllm.model_executor.models.grugmoe.current_platform.is_tpu",
         lambda: is_tpu,
     )
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: not is_tpu)
 
 
 def test_grug_moe_preserves_gpu_tensor_parallel_restriction(monkeypatch):
@@ -817,6 +818,17 @@ def test_grug_moe_quantization_platform_support(
     else:
         with pytest.raises(NotImplementedError, match="supports only online FP8"):
             _raise_for_unsupported_modes(fake_config)
+
+
+def test_grug_moe_rejects_online_fp8_on_torch_reference_path(monkeypatch):
+    config = _minimal_vllm_config_for_mode_check(
+        quantization_method="online:fp8_per_tensor"
+    )
+    _patch_grug_parallel_runtime(monkeypatch, config, is_tpu=False)
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: False)
+
+    with pytest.raises(NotImplementedError, match="supports only online FP8"):
+        _raise_for_unsupported_modes(config)
 
 
 @pytest.mark.parametrize(
