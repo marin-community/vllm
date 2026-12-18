@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from base64 import urlsafe_b64encode
 from dataclasses import dataclass
 from enum import Enum
+from hashlib import sha256
 
 import pytest
 
+from vllm import envs
 from vllm.config.cache import CacheConfig
 from vllm.config.scheduler import SchedulerConfig
 from vllm.config.utils import get_hash_factors, hash_factors, normalize_value
@@ -300,3 +303,52 @@ print(hash_factors(envs.compile_factors()))
         "HOME relocation changed the compile-cache env hash - a "
         "location-only derived var is leaking into the key"
     )
+
+
+def _write_wheel_record(root, name, path, content):
+    dist_info = root / f"{name.lower()}-13.2.86.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text(f"Name: {name}\nVersion: 13.2.86\n")
+    digest = urlsafe_b64encode(sha256(content).digest()).decode().rstrip("=")
+    (dist_info / "RECORD").write_text(
+        f"{path.relative_to(root).as_posix()},sha256={digest},{len(content)}\n"
+    )
+
+
+def test_compile_cache_key_uses_cuda_toolkit_wheel_contents(tmp_path, monkeypatch):
+    def compile_hash(directory, layout, compiler):
+        root = tmp_path / directory
+        cuda_home = root / layout
+        nvcc = cuda_home / "bin" / "nvcc"
+        nvcc.parent.mkdir(parents=True)
+        nvcc.write_bytes(compiler)
+        _write_wheel_record(root, "NVIDIA_cuda_nvcc", nvcc, compiler)
+        monkeypatch.syspath_prepend(str(root))
+        monkeypatch.setenv("CUDA_HOME", str(cuda_home))
+        return hash_factors(envs.compile_factors())
+
+    original = compile_hash("original", "nvidia/cu13", b"compiler A")
+    assert original == compile_hash("relocated", "nvidia/cu13", b"compiler A")
+    assert original == compile_hash("alternate", "tools/cuda/13", b"compiler A")
+    assert original != compile_hash("different", "nvidia/cu13", b"compiler B")
+
+
+def test_compile_cache_uses_cuda_path_for_missing_or_conflicting_records(
+    tmp_path, monkeypatch
+):
+    toolkit = tmp_path / "cuda"
+    nvcc = toolkit / "bin" / "nvcc"
+    nvcc.parent.mkdir(parents=True)
+    nvcc.write_bytes(b"compiler")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("CUDA_HOME", str(toolkit))
+
+    header = toolkit / "cuda.h"
+    header.write_bytes(b"header")
+    _write_wheel_record(tmp_path, "nvidia_cuda_runtime", header, b"header")
+    _write_wheel_record(tmp_path, "other_package", nvcc, b"compiler")
+    assert envs.compile_factors()["CUDA_HOME"] == str(toolkit)
+
+    _write_wheel_record(tmp_path, "nvidia_cuda_nvcc", nvcc, b"compiler")
+    _write_wheel_record(tmp_path, "nvidia_cuda_tools", nvcc, b"other")
+    assert envs.compile_factors()["CUDA_HOME"] == str(toolkit)

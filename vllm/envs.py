@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import functools
+import importlib.metadata
 import json
 import logging
 import os
@@ -9,7 +10,11 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Callable
+from hashlib import sha256
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
+
+from packaging.utils import canonicalize_name
 
 if TYPE_CHECKING:
     VLLM_HOST_IP: str = ""
@@ -2252,6 +2257,40 @@ def validate_environ(hard_fail: bool) -> None:
                 logger.warning("Unknown vLLM environment variable detected: %s", env)
 
 
+def _cuda_toolkit_compile_factor(cuda_home: str) -> str | tuple[str, str]:
+    """Return the NVIDIA wheel digest or the configured path if unavailable."""
+    try:
+        toolkit = Path(cuda_home).resolve()
+        if not (toolkit / "bin/nvcc").is_file():
+            return cuda_home
+        file_hashes: dict[str, str] = {}
+        for dist in importlib.metadata.distributions():
+            name = canonicalize_name(dist.metadata.get("Name", ""))
+            if not name.startswith("nvidia-"):
+                continue
+            files = dist.files
+            if files is None:
+                return cuda_home
+            for entry in files:
+                path = Path(entry.locate()).resolve()
+                if not path.is_relative_to(toolkit):
+                    continue
+                if entry.hash is None or not entry.hash.mode or not entry.hash.value:
+                    return cuda_home
+                relative_path = path.relative_to(toolkit).as_posix()
+                digest = f"{entry.hash.mode}={entry.hash.value}"
+                if file_hashes.get(relative_path, digest) != digest:
+                    return cuda_home
+                file_hashes[relative_path] = digest
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        logger.debug("Could not read CUDA toolkit metadata for %s: %s", cuda_home, exc)
+        return cuda_home
+
+    if "bin/nvcc" not in file_hashes:
+        return cuda_home
+    return ("wheel", sha256(json.dumps(file_hashes, sort_keys=True).encode()).hexdigest())
+
+
 def compile_factors() -> dict[str, object]:
     """Return env vars used for torch.compile cache keys.
 
@@ -2361,6 +2400,8 @@ def compile_factors() -> dict[str, object]:
             )
             continue
 
+        if factor == "CUDA_HOME" and raw:
+            raw = _cuda_toolkit_compile_factor(raw)
         factors[factor] = normalize_value(raw)
 
     ray_noset_env_vars = [
