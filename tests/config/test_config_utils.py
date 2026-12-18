@@ -305,22 +305,50 @@ print(hash_factors(envs.compile_factors()))
     )
 
 
+def _write_wheel_record(root, name, path, content):
+    dist_info = root / f"{name.lower()}-13.2.86.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text(f"Name: {name}\nVersion: 13.2.86\n")
+    digest = urlsafe_b64encode(sha256(content).digest()).decode().rstrip("=")
+    (dist_info / "RECORD").write_text(
+        f"{path.relative_to(root).as_posix()},sha256={digest},{len(content)}\n"
+    )
+
+
 def test_compile_cache_key_uses_cuda_toolkit_wheel_contents(tmp_path, monkeypatch):
-    def compile_hash(directory, compiler):
-        site_packages = tmp_path / directory / "site-packages"
-        cuda_home = site_packages / "nvidia" / "cu13"
+    def compile_hash(directory, layout, compiler):
+        root = tmp_path / directory
+        cuda_home = root / layout
         nvcc = cuda_home / "bin" / "nvcc"
         nvcc.parent.mkdir(parents=True)
         nvcc.write_bytes(compiler)
-        dist_info = site_packages / "nvidia_cuda_nvcc-13.2.86.dist-info"
-        dist_info.mkdir()
-        digest = urlsafe_b64encode(sha256(compiler).digest()).decode().rstrip("=")
-        (dist_info / "RECORD").write_text(
-            f"nvidia/cu13/bin/nvcc,sha256={digest},{len(compiler)}\n"
-        )
+        _write_wheel_record(root, "NVIDIA_cuda_nvcc", nvcc, compiler)
+        monkeypatch.syspath_prepend(str(root))
         monkeypatch.setenv("CUDA_HOME", str(cuda_home))
         return hash_factors(envs.compile_factors())
 
-    original = compile_hash("original", b"compiler A")
-    assert original == compile_hash("relocated", b"compiler A")
-    assert original != compile_hash("different", b"compiler B")
+    original = compile_hash("original", "nvidia/cu13", b"compiler A")
+    assert original == compile_hash("relocated", "nvidia/cu13", b"compiler A")
+    assert original == compile_hash("alternate", "tools/cuda/13", b"compiler A")
+    assert original != compile_hash("different", "nvidia/cu13", b"compiler B")
+
+
+def test_compile_cache_uses_cuda_path_for_missing_or_conflicting_records(
+    tmp_path, monkeypatch
+):
+    toolkit = tmp_path / "cuda"
+    nvcc = toolkit / "bin" / "nvcc"
+    nvcc.parent.mkdir(parents=True)
+    nvcc.write_bytes(b"compiler")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("CUDA_HOME", str(toolkit))
+
+    header = toolkit / "cuda.h"
+    header.write_bytes(b"header")
+    _write_wheel_record(tmp_path, "nvidia_cuda_runtime", header, b"header")
+    _write_wheel_record(tmp_path, "other_package", nvcc, b"compiler")
+    assert envs.compile_factors()["CUDA_HOME"] == str(toolkit)
+
+    _write_wheel_record(tmp_path, "nvidia_cuda_nvcc", nvcc, b"compiler")
+    _write_wheel_record(tmp_path, "nvidia_cuda_tools", nvcc, b"other")
+    assert envs.compile_factors()["CUDA_HOME"] == str(toolkit)
