@@ -22,6 +22,16 @@ Everything Marin adds on top of upstream is small and deliberate:
   plus one registry line in each of `vllm/model_executor/models/registry.py`,
   `vllm/transformers_utils/config.py`, and
   `vllm/transformers_utils/configs/__init__.py`.
+- **Multi-turn cache and routing options** — opt-in, exact `CacheConfig` fields
+  (`keep_sliding_window_prompt_end`, `mamba_keep_prompt_end`, `keep_reply_end`,
+  `kv_offloading_memory`) and `ParallelConfig.data_parallel_session_affinity`.
+  The logic lives in `vllm/v1/core/kv_keep.py`,
+  `vllm/v1/kv_offload/cpu/memfd_region.py` and
+  `vllm/v1/engine/dp_session_affinity.py` with their tests; the upstream files
+  carry hooks in the v1 KV cache manager and coordinator, the scheduler's
+  `KVCacheManager` call, the CPU offload region, specs and connector config, the
+  DP client, and the fields in `vllm/config/{cache,parallel}.py` and
+  `vllm/engine/arg_utils.py`.
 - **Surgical edits** — a scheduler held-request skip (`vllm/v1/core/sched/scheduler.py`),
   TPU head-padding validation (`vllm/config/model.py`), TPU/macOS build tweaks
   (`setup.py`), a logger tweak (`vllm/logger.py`), layerwise reload memory

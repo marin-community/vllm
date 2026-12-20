@@ -13,6 +13,7 @@ from vllm.v1.core.kv_cache_utils import (
     KVCacheBlock,
     dcp_world_size_for_kv_cache_spec,
 )
+from vllm.v1.core.kv_keep import KVCacheKeep
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     MambaManager,
@@ -69,6 +70,8 @@ class KVCacheCoordinator(ABC):
     """
 
     enable_partial_hash_hits = False
+    # Opt-in retention that remove_skipped_blocks defers to; set by KVCacheManager.
+    kv_keep: KVCacheKeep | None = None
 
     def __init__(
         self,
@@ -443,6 +446,11 @@ class KVCacheCoordinator(ABC):
                 free gap blocks between the prefill tail and decode window; other
                 manager types ignore it.
         """
+        if self.kv_keep is not None:
+            self.kv_keep.remove_skipped_blocks(
+                request_id, processed_computed_tokens, num_prompt_tokens
+            )
+            return
         for manager in self.single_type_managers:
             manager.remove_skipped_blocks(
                 request_id, processed_computed_tokens, num_prompt_tokens
