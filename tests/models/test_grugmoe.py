@@ -37,6 +37,9 @@ from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+    CompressedTensorsConfig,
+)
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.online.base import (
     OnlineQuantizationConfig,
@@ -752,6 +755,38 @@ def _minimal_vllm_config_for_mode_check(
         quant_config = Fp8Config(
             is_checkpoint_fp8_serialized=is_checkpoint_fp8_serialized
         )
+    elif quantization_method == "compressed-tensors":
+        quant_config = CompressedTensorsConfig.from_config(
+            {
+                "quant_method": "compressed-tensors",
+                "format": "float-quantized",
+                "quantization_status": "compressed",
+                "config_groups": {
+                    "group_0": {
+                        "targets": ["Linear"],
+                        "weights": {
+                            "type": "float",
+                            "num_bits": 8,
+                            "strategy": "group",
+                            "group_size": 32,
+                            "symmetric": True,
+                            "dynamic": False,
+                            "scale_dtype": "torch.uint8",
+                        },
+                        "input_activations": {
+                            "type": "float",
+                            "num_bits": 8,
+                            "strategy": "group",
+                            "group_size": 32,
+                            "symmetric": True,
+                            "dynamic": True,
+                            "scale_dtype": "torch.uint8",
+                        },
+                    }
+                },
+                "ignore": ["lm_head"],
+            }
+        )
     elif quantization_method.startswith("online:"):
         scheme = quantization_method.removeprefix("online:")
         quant_config = OnlineQuantizationConfig(QuantizationConfigArgs(moe=scheme))
@@ -798,6 +833,8 @@ def test_grug_moe_preserves_gpu_tensor_parallel_restriction(monkeypatch):
         (False, "online:fp8_per_block", False, False),
         (False, "online:fp8_per_channel", False, False),
         (True, "online:fp8_per_tensor", False, False),
+        (False, "compressed-tensors", False, True),
+        (True, "compressed-tensors", False, False),
     ],
 )
 def test_grug_moe_quantization_platform_support(
@@ -824,6 +861,17 @@ def test_grug_moe_quantization_platform_support(
 def test_grug_moe_rejects_online_fp8_on_torch_reference_path(monkeypatch):
     config = _minimal_vllm_config_for_mode_check(
         quantization_method="online:fp8_per_tensor"
+    )
+    _patch_grug_parallel_runtime(monkeypatch, config, is_tpu=False)
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: False)
+
+    with pytest.raises(NotImplementedError, match="supports only online FP8"):
+        _raise_for_unsupported_modes(config)
+
+
+def test_grug_moe_rejects_compressed_tensors_on_torch_reference_path(monkeypatch):
+    config = _minimal_vllm_config_for_mode_check(
+        quantization_method="compressed-tensors"
     )
     _patch_grug_parallel_runtime(monkeypatch, config, is_tpu=False)
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: False)
@@ -2085,6 +2133,85 @@ def test_grug_moe_expert_weights_load_into_fused_moe_layout(split: bool):
         up_weight,
     )
     torch.testing.assert_close(routed_experts.w2_weight, down_weight)
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["stacked", "split"])
+def test_grug_moe_expert_weight_scales_load_into_fused_moe_layout(split: bool):
+    num_experts = 4
+    intermediate_dim = 6
+    hidden_scale_blocks = 2
+    inter_scale_blocks = 1
+
+    w13_scale = nn.Parameter(
+        torch.zeros(
+            (num_experts, 2 * intermediate_dim, hidden_scale_blocks),
+            dtype=torch.uint8,
+        ),
+        requires_grad=False,
+    )
+    w2_scale = nn.Parameter(
+        torch.zeros(
+            (num_experts, 4, inter_scale_blocks),
+            dtype=torch.uint8,
+        ),
+        requires_grad=False,
+    )
+
+    def _scale_loader(
+        param: nn.Parameter,
+        loaded_weight: torch.Tensor,
+        weight_name: str,
+        shard_id: str,
+        expert_id: int,
+        return_success: bool = False,
+    ) -> bool:
+        del weight_name, return_success
+        if shard_id == "w1":
+            param.data[expert_id, :intermediate_dim].copy_(loaded_weight)
+        elif shard_id == "w3":
+            param.data[expert_id, intermediate_dim:].copy_(loaded_weight)
+        elif shard_id == "w2":
+            param.data[expert_id].copy_(loaded_weight)
+        else:
+            raise AssertionError(f"Unexpected shard_id: {shard_id}")
+        return True
+
+    w13_scale.weight_loader = _scale_loader
+    w2_scale.weight_loader = _scale_loader
+    params_dict = {
+        "experts.routed_experts.w13_weight_scale": w13_scale,
+        "experts.routed_experts.w2_weight_scale": w2_scale,
+    }
+
+    gate_scale = torch.arange(
+        num_experts * intermediate_dim * hidden_scale_blocks,
+        dtype=torch.uint8,
+    ).view(num_experts, intermediate_dim, hidden_scale_blocks)
+    up_scale = (gate_scale + 100).to(torch.uint8)
+    down_scale = torch.arange(
+        num_experts * 4 * inter_scale_blocks,
+        dtype=torch.uint8,
+    ).view(num_experts, 4, inter_scale_blocks)
+
+    for projection, scale in (
+        ("gate_proj", gate_scale),
+        ("up_proj", up_scale),
+        ("down_proj", down_scale),
+    ):
+        if split:
+            shards = (
+                (f"experts.{expert_id}.{projection}.weight_scale", scale[expert_id])
+                for expert_id in reversed(range(num_experts))
+            )
+        else:
+            shards = ((f"experts.{projection}.weight_scale", scale),)
+        for name, shard in shards:
+            mapped = _try_load_grug_expert_weight(name, shard, params_dict)
+            assert mapped is not None
+
+    torch.testing.assert_equal(w13_scale[:, :intermediate_dim, :], gate_scale)
+    torch.testing.assert_equal(w13_scale[:, intermediate_dim:, :], up_scale)
+    torch.testing.assert_equal(w2_scale, down_scale)
 
 
 def test_grug_moe_tiny_decoder_layer_matches_reference_math():

@@ -39,6 +39,9 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
     causal_conv1d_update,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+    CompressedTensorsConfig,
+)
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.online.base import (
     OnlineQuantizationConfig,
@@ -671,7 +674,10 @@ class GrugMoeMLP(nn.Module):
             params_dtype=torch.float32,
             quant_config=(
                 None
-                if isinstance(quant_config, (Fp8Config, OnlineQuantizationConfig))
+                if isinstance(
+                    quant_config,
+                    (Fp8Config, OnlineQuantizationConfig, CompressedTensorsConfig),
+                )
                 else quant_config
             ),
             disable_tp=True,
@@ -1359,7 +1365,9 @@ class GrugMoeModel(nn.Module, EagleModelMixin):
         return hidden_states
 
 
-def _is_supported_online_fp8(quant_config: QuantizationConfig) -> bool:
+def _is_supported_gpu_quant_config(quant_config: QuantizationConfig) -> bool:
+    if isinstance(quant_config, CompressedTensorsConfig):
+        return current_platform.is_cuda_alike()
     if isinstance(quant_config, Fp8Config):
         return not quant_config.is_checkpoint_fp8_serialized
     if not isinstance(quant_config, OnlineQuantizationConfig):
@@ -1400,11 +1408,11 @@ def _raise_for_unsupported_modes(vllm_config: VllmConfig) -> None:
     quant_config = vllm_config.quant_config
     if quant_config is not None and (
         (is_tpu and quant_config.get_name() != _UNQUANTIZED_METHOD)
-        or (not is_tpu and not _is_supported_online_fp8(quant_config))
+        or (not is_tpu and not _is_supported_gpu_quant_config(quant_config))
     ):
         raise NotImplementedError(
-            "GrugMoE supports only online FP8 quantization on GPU "
-            "and unquantized execution on TPU"
+            "GrugMoE supports only online FP8 or compressed-tensors quantization "
+            "on GPU and unquantized execution on TPU"
         )
     if not is_tpu and parallel_config.tensor_parallel_size != 1:
         raise NotImplementedError(
@@ -1439,6 +1447,21 @@ _EXPERT_WEIGHT_MAPPING: tuple[tuple[str, str, str], ...] = (
         "experts.routed_experts.w13_weight",
         "w3",
     ),
+    (
+        "experts.gate_proj.weight_scale",
+        "experts.routed_experts.w13_weight_scale",
+        "w1",
+    ),
+    (
+        "experts.down_proj.weight_scale",
+        "experts.routed_experts.w2_weight_scale",
+        "w2",
+    ),
+    (
+        "experts.up_proj.weight_scale",
+        "experts.routed_experts.w13_weight_scale",
+        "w3",
+    ),
 )
 
 def _try_load_grug_expert_weight(
@@ -1454,7 +1477,7 @@ def _try_load_grug_expert_weight(
             prefix.rsplit(".", 1)[-1] == "experts"
             and expert_id.isdecimal()
             and projection in {"gate_proj", "down_proj", "up_proj"}
-            and suffix == "weight"
+            and suffix in {"weight", "weight_scale"}
         ):
             if loaded_weight.ndim != 2:
                 raise ValueError(
@@ -1462,7 +1485,7 @@ def _try_load_grug_expert_weight(
                     f"{loaded_weight.ndim}D for {name!r}"
                 )
             split_expert_id = int(expert_id)
-            name = f"{prefix}.{projection}.weight"
+            name = f"{prefix}.{projection}.{suffix}"
 
     for weight_name, param_name, shard_id in _EXPERT_WEIGHT_MAPPING:
         if weight_name not in name:
