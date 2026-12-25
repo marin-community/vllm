@@ -777,12 +777,63 @@ def _patch_grug_parallel_runtime(monkeypatch, fake_config, *, is_tpu):
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: not is_tpu)
 
 
-def test_grug_moe_preserves_gpu_tensor_parallel_restriction(monkeypatch):
-    fake_config = _minimal_vllm_config_for_mode_check(tensor_parallel_size=8)
-    _patch_grug_parallel_runtime(monkeypatch, fake_config, is_tpu=False)
-
-    with pytest.raises(NotImplementedError, match="tensor_parallel_size=1"):
+def test_grug_moe_gpu_tensor_parallel_divisibility(monkeypatch):
+    hf_cfg = SimpleNamespace(
+        hidden_dim=128,
+        num_heads=24,
+        num_kv_heads=12,
+        local_kv_heads=12,
+        global_kv_heads=6,
+        shared_expert_intermediate_dim=64,
+        sconv=False,
+    )
+    for tp_size in (2, 4):
+        fake_config = _minimal_vllm_config_for_mode_check(tensor_parallel_size=tp_size)
+        fake_config.model_config = SimpleNamespace(hf_text_config=hf_cfg)
+        _patch_grug_parallel_runtime(monkeypatch, fake_config, is_tpu=False)
         _raise_for_unsupported_modes(fake_config)
+
+    bad_config = _minimal_vllm_config_for_mode_check(tensor_parallel_size=8)
+    bad_config.model_config = SimpleNamespace(hf_text_config=hf_cfg)
+    _patch_grug_parallel_runtime(monkeypatch, bad_config, is_tpu=False)
+    with pytest.raises(ValueError, match="must be divisible|to divide"):
+        _raise_for_unsupported_modes(bad_config)
+
+
+def test_grug_moe_kv_parallel_aligns_global_heads():
+    from vllm.model_executor.models.grugmoe import (
+        GrugMoeKVParallelLinear,
+        GrugMoeRuntimeConfig,
+    )
+
+    cfg = GrugMoeRuntimeConfig(
+        hidden_dim=32,
+        num_heads=24,
+        num_kv_heads=12,
+        local_kv_heads=12,
+        global_kv_heads=6,
+        head_dim=4,
+    )
+    # Build a fake loader instance without initializing distributed groups.
+    layer = object.__new__(GrugMoeKVParallelLinear)
+    layer.total_kv_heads = cfg.num_kv_heads
+    layer.logical_kv_heads = 6
+    layer.head_dim = 4
+    layer.tp_size = 4
+
+    # Logical heads 0..5 filled with their index; padded rows 6..11 are -1.
+    raw = torch.full((12, 4, 32), -1.0)
+    for h in range(6):
+        raw[h] = float(h)
+    aligned = layer._align_loaded_weight(raw.reshape(48, 32)).view(12, 4, 32)
+    expected_heads = [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5]
+    for idx, exp in enumerate(expected_heads):
+        assert torch.all(aligned[idx] == float(exp))
+
+    # TP1 preserves the unaligned weight untouched.
+    layer.tp_size = 1
+    flat = raw.reshape(48, 32)
+    assert torch.equal(layer._align_loaded_weight(flat), flat)
 
 
 @pytest.mark.parametrize(
