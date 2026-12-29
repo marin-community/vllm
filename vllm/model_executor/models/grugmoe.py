@@ -3,7 +3,7 @@
 """Correctness-first GPU and TPU implementation of Marin GrugMoE."""
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import islice
 from typing import Any
 
@@ -151,7 +151,18 @@ def get_grug_moe_runtime_info(
     )
     if first_layer is None:
         raise RuntimeError("GrugMoE runtime info requires a local decoder layer")
-    moe_runner = first_layer.mlp.experts
+    moe_layers = [
+        layer
+        for layer in layers
+        if isinstance(layer, GrugMoeDecoderLayer) and layer.mlp is not None
+    ]
+    if not moe_layers:
+        raise RuntimeError("GrugMoE runtime info requires a local routed-expert layer")
+    # Uneven layers differ in size; report the largest, which sets peak load.
+    moe_runner = max(
+        (layer.mlp.experts for layer in moe_layers),
+        key=lambda runner: runner.moe_config.num_experts,
+    )
     moe_config = moe_runner.moe_config
     moe_parallel_config = moe_config.moe_parallel_config
     expert_map_manager = moe_runner.expert_map_manager
@@ -188,6 +199,19 @@ def _log_grug_moe_runtime_info(
     vllm_config: VllmConfig,
     model: nn.Module,
 ) -> None:
+    grug_model = model.model
+    counts = grug_model.config.layer_expert_counts[
+        grug_model.start_layer : grug_model.end_layer
+    ]
+    if len(set(counts)) > 1 or not any(counts):
+        logger.info(
+            "GrugMoE routed experts in layers [%d,%d): %s",
+            grug_model.start_layer,
+            grug_model.end_layer,
+            list(counts),
+        )
+    if not any(counts):
+        return
     info = get_grug_moe_runtime_info(vllm_config, model)
     logger.info(
         "GrugMoE effective config: TP=%d/%d PP=%d/%d layers=[%d,%d) "
@@ -224,6 +248,9 @@ class GrugMoeRuntimeConfig:
     shared_expert_intermediate_dim: int = 5632
     num_shared_experts: int = 1
     num_experts: int = 8
+    # Routed experts of each layer; 0 leaves only the layer's shared experts.
+    # None gives every layer num_experts.
+    num_experts_per_layer: tuple[int, ...] | None = None
     num_experts_per_token: int = 2
     latent_dim: int | None = None
     num_layers: int = 24
@@ -262,6 +289,7 @@ class GrugMoeRuntimeConfig:
         latent_dim = _config_attr(config, ("latent_dim",))
         local_kv_heads = _config_attr(config, ("local_kv_heads",))
         global_kv_heads = _config_attr(config, ("global_kv_heads",))
+        num_experts_per_layer = _config_attr(config, ("num_experts_per_layer",))
         return cls(
             vocab_size=int(_config_attr(config, ("vocab_size",))),
             artifact_schema_version=int(
@@ -290,6 +318,11 @@ class GrugMoeRuntimeConfig:
             ),
             num_experts=int(
                 _config_attr(config, ("num_experts", "num_local_experts"), 8)
+            ),
+            num_experts_per_layer=(
+                None
+                if num_experts_per_layer is None
+                else tuple(int(count) for count in num_experts_per_layer)
             ),
             num_experts_per_token=int(
                 _config_attr(
@@ -360,6 +393,12 @@ class GrugMoeRuntimeConfig:
     @property
     def attention_layer_types(self) -> tuple[str, ...]:
         return tuple(grug_moe_layer_types(self.num_layers, self.global_every))
+
+    @property
+    def layer_expert_counts(self) -> tuple[int, ...]:
+        if self.num_experts_per_layer is None:
+            return (self.num_experts,) * self.num_layers
+        return self.num_experts_per_layer
 
     @property
     def is_hero(self) -> bool:
@@ -449,6 +488,25 @@ class GrugMoeRuntimeConfig:
             raise ValueError(
                 "num_experts_per_token must be < num_experts for QB routing"
             )
+        if self.num_experts_per_layer is not None:
+            counts = self.num_experts_per_layer
+            if len(counts) != self.num_layers:
+                raise ValueError(
+                    f"num_experts_per_layer has {len(counts)} entries for "
+                    f"{self.num_layers} layers"
+                )
+            # vLLM sizes expert parallelism from num_experts alone.
+            if max(counts) != self.num_experts:
+                raise ValueError(
+                    "num_experts must equal the largest num_experts_per_layer entry"
+                )
+            if any(
+                count != 0 and count <= self.num_experts_per_token for count in counts
+            ):
+                raise ValueError(
+                    "num_experts_per_layer entries must be 0 or "
+                    "> num_experts_per_token for QB routing"
+                )
         if self.latent_dim is not None and not 0 < self.latent_dim <= self.hidden_dim:
             raise ValueError(
                 f"latent_dim must be in (0, hidden_dim={self.hidden_dim}]"
@@ -1174,11 +1232,16 @@ class GrugMoeDecoderLayer(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.mlp_gated_norm",
         )
-        self.mlp = GrugMoeMLP(
-            cfg,
-            params_dtype,
-            quant_config=quant_config,
-            prefix=f"{prefix}.mlp",
+        num_experts = cfg.layer_expert_counts[layer_index]
+        self.mlp = (
+            GrugMoeMLP(
+                replace(cfg, num_experts=num_experts),
+                params_dtype,
+                quant_config=quant_config,
+                prefix=f"{prefix}.mlp",
+            )
+            if num_experts > 0
+            else None
         )
         self.shared_expert = (
             GrugMoeDenseMLP(
@@ -1240,7 +1303,9 @@ class GrugMoeDecoderLayer(nn.Module):
         hidden_states = hidden_states + attn_out
 
         mlp_in = self.mlp_gated_norm(self.post_attention_layernorm(hidden_states))
-        mlp_out = self.mlp(mlp_in)
+        mlp_out = (
+            self.mlp(mlp_in) if self.mlp is not None else torch.zeros_like(mlp_in)
+        )
         if self.shared_expert is not None:
             mlp_out = mlp_out + self.shared_expert(mlp_in)
         for shared_expert in self.shared_experts:
@@ -1414,6 +1479,19 @@ def _raise_for_unsupported_modes(vllm_config: VllmConfig) -> None:
             )
     if vllm_config.lora_config is not None:
         raise NotImplementedError("GrugMoE does not support LoRA")
+    if (
+        model_config is not None
+        and parallel_config.enable_expert_parallel
+        and parallel_config.enable_ep_weight_filter
+    ):
+        counts = getattr(model_config.hf_text_config, "num_experts_per_layer", None)
+        if len(set(counts or ()) - {0}) > 1:
+            # The filter derives one set of local experts from num_experts, so it
+            # would drop experts that this rank owns in the smaller layers.
+            raise NotImplementedError(
+                "GrugMoE layers with different non-zero expert counts do not "
+                "support enable_ep_weight_filter"
+            )
     quant_config = vllm_config.quant_config
     if quant_config is not None and (
         (is_tpu and quant_config.get_name() != _UNQUANTIZED_METHOD)
@@ -1633,11 +1711,20 @@ class GrugMoeForCausalLM(
             "rotary_emb.cos_cached",
             "rotary_emb.sin_cached",
         )
+        # A checkpoint may still hold the routed experts of a layer that the
+        # config empties.
+        empty_mlp_prefixes = tuple(
+            f"model.layers.{layer_index}.mlp."
+            for layer_index, count in enumerate(self.config.layer_expert_counts)
+            if count == 0
+        )
 
         for name, loaded_weight in weights:
             if self.tie_word_embeddings and name.startswith("lm_head."):
                 continue
             if any(substring in name for substring in unused_substrings):
+                continue
+            if name.startswith(empty_mlp_prefixes):
                 continue
             if is_pp_missing_parameter(name, self):
                 continue
