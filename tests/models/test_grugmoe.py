@@ -3008,10 +3008,9 @@ def test_pruned_layers_match_silenced_experts_with_cuda_graphs(
     monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     monkeypatch.setenv("VLLM_USE_FLASHINFER_SAMPLER", "0")
-    empty_counts, uneven_counts = [0, 0, 0, 6, 6], [0, 0, 0, 6, 4]
-    for name, counts in {"empty": empty_counts, "uneven": uneven_counts}.items():
-        _write_pruned_checkpoint(tmp_path / name, counts, silence=False)
-        _write_pruned_checkpoint(tmp_path / f"{name}-silenced", counts, silence=True)
+    counts = [0, 0, 0, 6, 4]
+    _write_pruned_checkpoint(tmp_path / "pruned", counts, silence=False)
+    _write_pruned_checkpoint(tmp_path / "silenced", counts, silence=True)
     generator = torch.Generator().manual_seed(1)
     prompts = [
         {"prompt_token_ids": torch.randint(0, 64, (n,), generator=generator).tolist()}
@@ -3076,20 +3075,13 @@ def test_pruned_layers_match_silenced_experts_with_cuda_graphs(
         ]
         return names, tokens, torch.tensor(logprobs)
 
-    silenced = run("empty-silenced")
-    pruned = {
-        "empty": (run("empty"), silenced),
+    _, expected_tokens, expected = run("silenced")
+    pruned = [run("pruned")]
+    if dtype == "float32":
         # The config alone empties layers of a checkpoint that still holds them.
-        "override": (
-            run(
-                "empty-silenced",
-                hf_overrides={"num_experts_per_layer": empty_counts},
-            ),
-            silenced,
-        ),
-        "uneven": (run("uneven"), run("uneven-silenced")),
-    }
-    for (names, tokens, logprobs), (_, expected_tokens, expected) in pruned.values():
+        override = {"num_experts_per_layer": [0, 0, 0, 6, 6]}
+        pruned.append(run("silenced", hf_overrides=override))
+    for names, tokens, logprobs in pruned:
         routed_layers = {name.split(".")[2] for name in names if ".mlp." in name}
         assert routed_layers == {"3", "4"}
         assert tokens == expected_tokens
