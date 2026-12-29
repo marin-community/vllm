@@ -2840,6 +2840,9 @@ def test_num_experts_per_layer_keeps_the_model_moe(tmp_path, counts):
         ([4, 4, 4, 4, 5], "largest"),
         ([4, 4, 4, 4, 2], "num_experts_per_token"),
         ([4, 4, 4, 4, -1], "num_experts_per_token"),
+        ([0.9, 4, 4, 4, 4], "list of integers"),
+        ([False, 4, 4, 4, 4], "list of integers"),
+        (4, "list of integers"),
     ],
 )
 def test_num_experts_per_layer_rejects_unusable_counts(tmp_path, counts, message):
@@ -2851,14 +2854,24 @@ def test_num_experts_per_layer_rejects_unusable_counts(tmp_path, counts, message
 
 
 @pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("enable_ep_weight_filter", True),
+        ("all2all_backend", "nixl_ep"),
+        ("all2all_backend", "flashinfer_nvlink_one_sided"),
+    ],
+)
+@pytest.mark.parametrize(
     ("counts", "supported"), [([0, 0, 0, 4, 4], True), ([0, 3, 4, 4, 4], False)]
 )
-def test_uneven_layers_reject_the_shared_expert_weight_filter(
-    monkeypatch, counts, supported
+def test_uneven_layers_reject_options_that_assume_one_count(
+    monkeypatch, option, value, counts, supported
 ):
     fake_config = _minimal_vllm_config_for_mode_check()
     fake_config.parallel_config.enable_expert_parallel = True
-    fake_config.parallel_config.enable_ep_weight_filter = True
+    fake_config.parallel_config.enable_ep_weight_filter = False
+    fake_config.parallel_config.all2all_backend = "allgather_reducescatter"
+    setattr(fake_config.parallel_config, option, value)
     fake_config.model_config = SimpleNamespace(
         hf_text_config=SimpleNamespace(num_experts_per_layer=counts)
     )
@@ -2867,7 +2880,7 @@ def test_uneven_layers_reject_the_shared_expert_weight_filter(
     with (
         contextlib.nullcontext()
         if supported
-        else pytest.raises(NotImplementedError, match="enable_ep_weight_filter")
+        else pytest.raises(NotImplementedError, match=option)
     ):
         _raise_for_unsupported_modes(fake_config)
 

@@ -94,6 +94,8 @@ _UNQUANTIZED_METHOD = "unquantized"
 _HERO_ARTIFACT_SCHEMA_VERSION = 2
 _HERO_LOG_SCALING_ARTIFACT_SCHEMA_VERSION = 3
 _SUPPORTED_SCONV_SITES = frozenset({"k", "attn", "mlp"})
+# These configure one communicator from the first MoE layer and reuse it.
+_UNIFORM_EXPERT_BACKENDS = frozenset({"nixl_ep", "flashinfer_nvlink_one_sided"})
 
 
 def _config_attr(config: Any, names: tuple[str, ...], default: Any = None) -> Any:
@@ -290,6 +292,12 @@ class GrugMoeRuntimeConfig:
         local_kv_heads = _config_attr(config, ("local_kv_heads",))
         global_kv_heads = _config_attr(config, ("global_kv_heads",))
         num_experts_per_layer = _config_attr(config, ("num_experts_per_layer",))
+        # int() would turn 0.9 or False into a silently emptied layer.
+        if num_experts_per_layer is not None and (
+            not isinstance(num_experts_per_layer, (list, tuple))
+            or any(type(count) is not int for count in num_experts_per_layer)
+        ):
+            raise ValueError("num_experts_per_layer must be a list of integers")
         return cls(
             vocab_size=int(_config_attr(config, ("vocab_size",))),
             artifact_schema_version=int(
@@ -320,9 +328,7 @@ class GrugMoeRuntimeConfig:
                 _config_attr(config, ("num_experts", "num_local_experts"), 8)
             ),
             num_experts_per_layer=(
-                None
-                if num_experts_per_layer is None
-                else tuple(int(count) for count in num_experts_per_layer)
+                None if num_experts_per_layer is None else tuple(num_experts_per_layer)
             ),
             num_experts_per_token=int(
                 _config_attr(
@@ -1479,19 +1485,21 @@ def _raise_for_unsupported_modes(vllm_config: VllmConfig) -> None:
             )
     if vllm_config.lora_config is not None:
         raise NotImplementedError("GrugMoE does not support LoRA")
-    if (
-        model_config is not None
-        and parallel_config.enable_expert_parallel
-        and parallel_config.enable_ep_weight_filter
-    ):
+    if model_config is not None and parallel_config.enable_expert_parallel:
         counts = getattr(model_config.hf_text_config, "num_experts_per_layer", None)
         if len(set(counts or ()) - {0}) > 1:
-            # The filter derives one set of local experts from num_experts, so it
-            # would drop experts that this rank owns in the smaller layers.
-            raise NotImplementedError(
-                "GrugMoE layers with different non-zero expert counts do not "
-                "support enable_ep_weight_filter"
-            )
+            if parallel_config.enable_ep_weight_filter:
+                # The filter derives one set of local experts from num_experts, so
+                # it would drop experts that this rank owns in the smaller layers.
+                raise NotImplementedError(
+                    "GrugMoE layers with different non-zero expert counts do not "
+                    "support enable_ep_weight_filter"
+                )
+            if parallel_config.all2all_backend in _UNIFORM_EXPERT_BACKENDS:
+                raise NotImplementedError(
+                    "GrugMoE layers with different non-zero expert counts do not "
+                    f"support all2all_backend={parallel_config.all2all_backend!r}"
+                )
     quant_config = vllm_config.quant_config
     if quant_config is not None and (
         (is_tpu and quant_config.get_name() != _UNQUANTIZED_METHOD)
