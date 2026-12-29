@@ -876,7 +876,108 @@ def test_grug_moe_rejects_compressed_tensors_on_torch_reference_path(monkeypatch
     _patch_grug_parallel_runtime(monkeypatch, config, is_tpu=False)
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: False)
 
-    with pytest.raises(NotImplementedError, match="supports only online FP8"):
+    with pytest.raises(
+        NotImplementedError,
+        match="supports only online FP8 or compressed-tensors MXFP8",
+    ):
+        _raise_for_unsupported_modes(config)
+
+
+@pytest.mark.parametrize(
+    "config_dict",
+    [
+        pytest.param(
+            {
+                "quant_method": "compressed-tensors",
+                "format": "float-quantized",
+                "quantization_status": "compressed",
+                "config_groups": {
+                    "group_0": {
+                        "targets": ["Linear"],
+                        "weights": {
+                            "type": "float",
+                            "num_bits": 8,
+                            "strategy": "tensor",
+                            "symmetric": True,
+                            "dynamic": False,
+                        },
+                        "input_activations": {
+                            "type": "float",
+                            "num_bits": 8,
+                            "strategy": "tensor",
+                            "symmetric": True,
+                            "dynamic": True,
+                        },
+                    }
+                },
+                "ignore": ["lm_head"],
+            },
+            id="fp8-per-tensor",
+        ),
+        pytest.param(
+            {
+                "quant_method": "compressed-tensors",
+                "format": "int-quantized",
+                "quantization_status": "compressed",
+                "config_groups": {
+                    "group_0": {
+                        "targets": ["Linear"],
+                        "weights": {
+                            "type": "int",
+                            "num_bits": 8,
+                            "strategy": "channel",
+                            "symmetric": True,
+                            "dynamic": False,
+                        },
+                        "input_activations": {
+                            "type": "int",
+                            "num_bits": 8,
+                            "strategy": "token",
+                            "symmetric": True,
+                            "dynamic": True,
+                        },
+                    }
+                },
+                "ignore": ["lm_head"],
+            },
+            id="int8",
+        ),
+        pytest.param(
+            {
+                "quant_method": "compressed-tensors",
+                "format": "float-quantized",
+                "quantization_status": "compressed",
+                "config_groups": {
+                    "group_0": {
+                        "targets": ["Linear"],
+                        "weights": {
+                            "type": "float",
+                            "num_bits": 8,
+                            "strategy": "group",
+                            "group_size": 32,
+                            "symmetric": True,
+                            "dynamic": False,
+                            "scale_dtype": "torch.uint8",
+                        },
+                    }
+                },
+                "ignore": ["lm_head"],
+            },
+            id="mxfp8-weights-only",
+        ),
+    ],
+)
+def test_grug_moe_rejects_non_mxfp8_compressed_tensors_schemes(
+    monkeypatch, config_dict
+):
+    config = _minimal_vllm_config_for_mode_check()
+    config.quant_config = CompressedTensorsConfig.from_config(config_dict)
+    _patch_grug_parallel_runtime(monkeypatch, config, is_tpu=False)
+
+    with pytest.raises(
+        NotImplementedError,
+        match="supports only online FP8 or compressed-tensors MXFP8",
+    ):
         _raise_for_unsupported_modes(config)
 
 

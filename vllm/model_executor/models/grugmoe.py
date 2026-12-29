@@ -1365,9 +1365,18 @@ class GrugMoeModel(nn.Module, EagleModelMixin):
         return hidden_states
 
 
+def _is_mxfp8_checkpoint(quant_config: CompressedTensorsConfig) -> bool:
+    schemes = quant_config.target_scheme_map.values()
+    return bool(schemes) and all(
+        quant_config._is_mxfp8(scheme.get("weights"))
+        and quant_config._is_mxfp8(scheme.get("input_activations"))
+        for scheme in schemes
+    )
+
+
 def _is_supported_gpu_quant_config(quant_config: QuantizationConfig) -> bool:
     if isinstance(quant_config, CompressedTensorsConfig):
-        return current_platform.is_cuda_alike()
+        return current_platform.is_cuda_alike() and _is_mxfp8_checkpoint(quant_config)
     if isinstance(quant_config, Fp8Config):
         return not quant_config.is_checkpoint_fp8_serialized
     if not isinstance(quant_config, OnlineQuantizationConfig):
@@ -1411,8 +1420,8 @@ def _raise_for_unsupported_modes(vllm_config: VllmConfig) -> None:
         or (not is_tpu and not _is_supported_gpu_quant_config(quant_config))
     ):
         raise NotImplementedError(
-            "GrugMoE supports only online FP8 or compressed-tensors quantization "
-            "on GPU and unquantized execution on TPU"
+            "GrugMoE supports only online FP8 or compressed-tensors MXFP8 "
+            "quantization on GPU and unquantized execution on TPU"
         )
     if not is_tpu and parallel_config.tensor_parallel_size != 1:
         raise NotImplementedError(
