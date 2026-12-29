@@ -2959,7 +2959,7 @@ def _write_pruned_checkpoint(path, counts, *, silence: bool) -> None:
                 tensors[f"{p}.shared_experts.{shared}.{name}.weight"] = weight(*shape)
         kept = 6 if silence else count
         router = weight(6, 16) * 4
-        bias = torch.zeros(6)
+        bias = weight(6)  # Non-zero, so that two experts do not tie exactly.
         bias[count:] = -1e4
         moe = {
             "router.weight": router[:kept],
@@ -2990,12 +2990,22 @@ def _write_pruned_checkpoint(path, counts, *, silence: bool) -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
-    ("dtype", "quantization"),
-    [("float32", None), ("bfloat16", None), ("bfloat16", "fp8")],
+    ("dtype", "quantization", "backend"),
+    [
+        ("float32", None, "inductor"),
+        ("bfloat16", None, "inductor"),
+        ("bfloat16", None, "eager"),
+        ("bfloat16", "fp8", "eager"),
+    ],
 )
 def test_pruned_layers_match_silenced_experts_with_cuda_graphs(
-    tmp_path, monkeypatch, dtype, quantization
+    tmp_path, monkeypatch, dtype, quantization, backend
 ):
+    # Inductor fuses the shared experts differently when it removes a routed branch,
+    # which changes the last digit. Triton rounds FP32 inputs to TF32 by default and
+    # would amplify that past the tolerance. In BF16 the last digit is already large,
+    # so only the generated tokens are compared there, and the eager cases are exact.
+    monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     monkeypatch.setenv("VLLM_USE_FLASHINFER_SAMPLER", "0")
     empty_counts, uneven_counts = [0, 0, 0, 6, 6], [0, 0, 0, 6, 4]
@@ -3029,6 +3039,7 @@ def test_pruned_layers_match_silenced_experts_with_cuda_graphs(
             enable_prefix_caching=False,
             gpu_memory_utilization=0.2,
             compilation_config={
+                "backend": backend,
                 "cudagraph_mode": "FULL_AND_PIECEWISE",
                 "splitting_ops": [
                     "vllm::unified_attention_with_output",
@@ -3045,7 +3056,10 @@ def test_pruned_layers_match_silenced_experts_with_cuda_graphs(
         (names,) = llm.apply_model(
             lambda model: [name for name, _ in model.named_parameters()]
         )
-        outputs = llm.generate(prompts, sampling)
+        # One at a time: tensor-wide FP8 scales depend on what shares the batch.
+        outputs = [llm.generate([prompt], sampling)[0] for prompt in prompts]
+        # Deleting the LLM does not stop its engine process, which holds the GPU.
+        llm.llm_engine.engine_core.shutdown()
         del llm
         cleanup_dist_env_and_memory()
         tokens = [list(output.outputs[0].token_ids) for output in outputs]
@@ -3079,4 +3093,5 @@ def test_pruned_layers_match_silenced_experts_with_cuda_graphs(
         routed_layers = {name.split(".")[2] for name in names if ".mlp." in name}
         assert routed_layers == {"3", "4"}
         assert tokens == expected_tokens
-        torch.testing.assert_close(logprobs, expected, rtol=0, atol=1e-4)
+        if (dtype, backend) != ("bfloat16", "inductor"):
+            torch.testing.assert_close(logprobs, expected, rtol=0, atol=1e-4)
