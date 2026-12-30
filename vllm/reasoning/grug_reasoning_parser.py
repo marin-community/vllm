@@ -74,6 +74,14 @@ class GrugReasoningParser(BaseThinkingReasoningParser):
     ) -> tuple[str | None, str | None]:
         if self.start_token not in model_output and self.end_token not in model_output:
             return None, model_output
+        # As in streaming, a tool call that opens before the reasoning closes ends the
+        # reasoning, so the tool parser sees the call in the content.
+        start = model_output.find(self.start_token)
+        body_start = start + len(self.start_token) if start >= 0 else 0
+        end = model_output.find(self.end_token, body_start)
+        tool = model_output.find(TOOL_CALL_START, body_start)
+        if tool >= 0 and (end < 0 or tool < end):
+            return model_output[body_start:tool] or None, model_output[tool:]
         return super().extract_reasoning(model_output, request)
 
     def extract_reasoning_streaming(

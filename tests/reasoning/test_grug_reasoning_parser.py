@@ -126,14 +126,20 @@ def test_grug_reasoning_parser_preserves_nothink_answer(parser: GrugReasoningPar
 def test_grug_reasoning_parser_splits_streaming_answer(parser: GrugReasoningParser):
     start_id, end_id = START_THINK_ID, END_THINK_ID
     reasoning = parser.extract_reasoning_streaming(
-        "", f"{START_THINK}The answer is 63.", f"{START_THINK}The answer is 63.", [],
-        [start_id, 1], [start_id, 1],
+        "",
+        f"{START_THINK}The answer is 63.",
+        f"{START_THINK}The answer is 63.",
+        [],
+        [start_id, 1],
+        [start_id, 1],
     )
     answer = parser.extract_reasoning_streaming(
         f"{START_THINK}The answer is 63.",
         f"{START_THINK}The answer is 63.{END_THINK}\\boxed{{63}}",
         f"{END_THINK}\\boxed{{63}}",
-        [start_id, 1], [start_id, 1, end_id, 2], [end_id, 2],
+        [start_id, 1],
+        [start_id, 1, end_id, 2],
+        [end_id, 2],
     )
 
     assert reasoning.reasoning == "The answer is 63."
@@ -194,9 +200,7 @@ def test_grug_streaming_ignores_previous_turn_closing_marker():
 
 
 def test_grug_streaming_holds_unmarked_reasoning_until_closing_marker():
-    result = stream_grug(
-        [("Check.", [1]), (f"{END_THINK}4", [END_THINK_ID, 2])], []
-    )
+    result = stream_grug([("Check.", [1]), (f"{END_THINK}4", [END_THINK_ID, 2])], [])
 
     assert result.reasoning == "Check."
     assert result.content == "4"
@@ -220,10 +224,56 @@ def test_grug_streaming_hands_marker_free_tool_call_to_hermes():
 
 
 def test_grug_streaming_preserves_marker_free_plain_answer():
-    result = stream_grug(
-        [("Plain", [1]), (" answer", [2])], []
-    )
+    result = stream_grug([("Plain", [1]), (" answer", [2])], [])
 
     assert result.reasoning == ""
     assert result.content == "Plain answer"
     assert result.calls == []
+
+
+CALL = '<tool_call>{"name": "calculator", "arguments": {"x": 1}}</tool_call>'
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        f"{START_THINK}I will compute.{CALL}",
+        f"{START_THINK}I will compute.{CALL}{END_THINK}",
+    ],
+)
+def test_grug_non_streaming_hands_tool_call_in_reasoning_to_hermes(output: str):
+    request = ChatCompletionRequest(
+        model="grug",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "calculator",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ],
+        tool_choice="auto",
+    )
+
+    reasoning, _, tool_calls = GrugWithTools(GrugTokenizer()).parse(
+        output, request, enable_auto_tools=True
+    )
+
+    assert reasoning == "I will compute."
+    assert [(call.name, json.loads(call.arguments)) for call in tool_calls] == [
+        ("calculator", {"x": 1})
+    ]
+
+
+def test_grug_non_streaming_keeps_a_tool_call_after_the_reasoning_in_content(
+    parser: GrugReasoningParser,
+):
+    request = ChatCompletionRequest(model="grug", messages=[])
+
+    reasoning, content = parser.extract_reasoning(
+        f"{START_THINK}Plan.{END_THINK}Answer.{CALL}", request
+    )
+
+    assert (reasoning, content) == ("Plan.", f"Answer.{CALL}")
