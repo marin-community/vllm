@@ -13,6 +13,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 import torch.utils.deterministic
+from safetensors.torch import save_file
 from torch import nn
 from transformers import AutoConfig
 
@@ -2816,3 +2817,273 @@ def test_log_scaling_is_identical_across_prefill_chunking_prefix_cache_and_decod
         torch.tensor(whole[:8]), torch.tensor(unscaled[:8]), **tolerance
     )
     assert (torch.tensor(whole[9:]) - torch.tensor(unscaled[9:])).abs().max() > 1e-2
+
+
+@pytest.mark.parametrize("counts", [[0, 0, 0, 4, 4], [3, 0, 4, 3, 4]])
+def test_num_experts_per_layer_keeps_the_model_moe(tmp_path, counts):
+    _write_hero_config(tmp_path / "model", num_experts_per_layer=counts)
+
+    model_config = ModelConfig(str(tmp_path / "model"), skip_tokenizer_init=True)
+
+    # An empty first layer must not make vLLM skip expert parallelism.
+    assert model_config.is_moe
+    assert model_config.get_num_experts() == 4
+    cfg = GrugMoeRuntimeConfig.from_hf_config(model_config.hf_text_config)
+    assert cfg.layer_expert_counts == tuple(counts)
+
+
+@pytest.mark.parametrize(
+    ("counts", "message"),
+    [
+        ([0, 4, 4, 4], "4 entries for 5 layers"),
+        ([0, 3, 3, 3, 3], "largest"),
+        ([4, 4, 4, 4, 5], "largest"),
+        ([4, 4, 4, 4, 2], "num_experts_per_token"),
+        ([4, 4, 4, 4, -1], "num_experts_per_token"),
+        ([0.9, 4, 4, 4, 4], "list of integers"),
+        ([False, 4, 4, 4, 4], "list of integers"),
+        (4, "list of integers"),
+    ],
+)
+def test_num_experts_per_layer_rejects_unusable_counts(tmp_path, counts, message):
+    _write_hero_config(tmp_path / "model", num_experts_per_layer=counts)
+    hf_config = get_config(tmp_path / "model", trust_remote_code=False)
+
+    with pytest.raises(ValueError, match=message):
+        GrugMoeRuntimeConfig.from_hf_config(hf_config)
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("enable_ep_weight_filter", True),
+        ("all2all_backend", "nixl_ep"),
+        ("all2all_backend", "flashinfer_nvlink_one_sided"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("counts", "supported"), [([0, 0, 0, 4, 4], True), ([0, 3, 4, 4, 4], False)]
+)
+def test_uneven_layers_reject_options_that_assume_one_count(
+    monkeypatch, option, value, counts, supported
+):
+    fake_config = _minimal_vllm_config_for_mode_check()
+    fake_config.parallel_config.enable_expert_parallel = True
+    fake_config.parallel_config.enable_ep_weight_filter = False
+    fake_config.parallel_config.all2all_backend = "allgather_reducescatter"
+    setattr(fake_config.parallel_config, option, value)
+    fake_config.model_config = SimpleNamespace(
+        hf_text_config=SimpleNamespace(num_experts_per_layer=counts)
+    )
+    _patch_grug_parallel_runtime(monkeypatch, fake_config, is_tpu=False)
+
+    with (
+        contextlib.nullcontext()
+        if supported
+        else pytest.raises(NotImplementedError, match=option)
+    ):
+        _raise_for_unsupported_modes(fake_config)
+
+
+def test_empty_layer_matches_silenced_routed_experts():
+    cfg = replace(_tiny_hero_config(), sconv=False)
+    full = GrugMoeDecoderLayer(cfg, None, torch.float32, prefix="full.layers.0")
+    empty = GrugMoeDecoderLayer(
+        replace(cfg, num_experts_per_layer=(0, 4, 4, 4, 4)).validate(),
+        None,
+        torch.float32,
+        prefix="empty.layers.0",
+    )
+    attention = _FakeAttention(cfg.hidden_dim)
+    full.self_attn = empty.self_attn = attention
+    generator = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        for param in full.parameters():
+            param.normal_(generator=generator)
+        full.mlp.latent_up_proj.weight.zero_()
+    full_state = dict(full.named_parameters())
+    removed = full_state.keys() - dict(empty.named_parameters()).keys()
+    assert removed == {f"mlp.{name}" for name, _ in full.mlp.named_parameters()}
+    with torch.no_grad():
+        for name, param in empty.named_parameters():
+            param.copy_(full_state[name])
+    x = torch.randn(3, cfg.hidden_dim, generator=generator)
+    positions = torch.arange(3)
+
+    with set_forward_context(None, get_current_vllm_config(), num_tokens=3):
+        assert torch.equal(empty(positions, x), full(positions, x))
+
+
+def _write_pruned_checkpoint(path, counts, *, silence: bool) -> None:
+    """Keep the first ``counts[i]`` of 6 experts, or silence the others in place."""
+    _write_hero_config(
+        path,
+        num_experts=6,
+        sconv=True,
+        **({} if silence else {"num_experts_per_layer": counts}),
+    )
+    generator = torch.Generator().manual_seed(0)
+
+    def weight(*shape):
+        return torch.randn(*shape, generator=generator) / shape[-1] ** 0.5
+
+    tensors = {
+        "model.embed_tokens.weight": weight(64, 16) * 4,
+        "model.embed_norm.weight": torch.ones(16),
+        "model.norm.weight": torch.ones(16),
+        "lm_head.weight": weight(64, 16) * 4,
+    }
+    gated_norms = ["model.embed_gated_norm", "model.final_gated_norm"]
+    for layer, count in enumerate(counts):
+        p = f"model.layers.{layer}"
+        gated_norms += [f"{p}.attn_gated_norm", f"{p}.mlp_gated_norm"]
+        for name, shape in {
+            "self_attn.q_proj": (128, 16),
+            "self_attn.k_proj": (64, 16),
+            "self_attn.v_proj": (64, 16),
+            "self_attn.o_proj": (16, 128),
+            "self_attn.attn_gate": (4, 16),
+            "self_attn.sconv_k": (4, 64),
+            "sconv_attn": (4, 16),
+            "sconv_mlp": (4, 16),
+        }.items():
+            tensors[f"{p}.{name}.weight"] = weight(*shape)
+        for name in ("input_layernorm", "post_attention_layernorm"):
+            tensors[f"{p}.{name}.weight"] = torch.ones(16)
+        for shared in range(2):
+            for name, shape in {
+                "gate_proj": (5, 16),
+                "up_proj": (5, 16),
+                "down_proj": (16, 5),
+            }.items():
+                tensors[f"{p}.shared_experts.{shared}.{name}.weight"] = weight(*shape)
+        kept = 6 if silence else count
+        router = weight(6, 16) * 4
+        bias = weight(6)  # Non-zero, so that two experts do not tie exactly.
+        bias[count:] = -1e4
+        moe = {
+            "router.weight": router[:kept],
+            "router.bias": bias[:kept],
+            "latent_down_proj.weight": weight(8, 16),
+            "latent_norm.weight": torch.ones(8),
+            "latent_up_proj.weight": weight(16, 8) * (count > 0),
+        }
+        for expert in range(6):
+            for name, shape in {
+                "gate_proj": (6, 8),
+                "up_proj": (6, 8),
+                "down_proj": (8, 6),
+            }.items():
+                value = weight(*shape) * 3
+                if expert < kept:
+                    moe[f"experts.{expert}.{name}.weight"] = value
+        if kept:
+            tensors |= {f"{p}.mlp.{name}": value for name, value in moe.items()}
+    for name in gated_norms:
+        tensors[f"{name}.down_proj.weight"] = weight(128, 16)
+        tensors[f"{name}.up_proj.weight"] = weight(16, 128)
+    save_file(
+        {name: value.contiguous() for name, value in tensors.items()},
+        path / "model.safetensors",
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    ("dtype", "quantization", "backend"),
+    [
+        ("float32", None, "inductor"),
+        ("bfloat16", None, "inductor"),
+        ("bfloat16", None, "eager"),
+        ("bfloat16", "fp8", "eager"),
+    ],
+)
+def test_pruned_layers_match_silenced_experts_with_cuda_graphs(
+    tmp_path, monkeypatch, dtype, quantization, backend
+):
+    # Inductor fuses the shared experts differently when it removes a routed branch,
+    # which changes the last digit. Triton rounds FP32 inputs to TF32 by default and
+    # would amplify that past the tolerance. In BF16 the last digit is already large,
+    # so only the generated tokens are compared there, and the eager cases are exact.
+    monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    monkeypatch.setenv("VLLM_USE_FLASHINFER_SAMPLER", "0")
+    counts = [0, 0, 0, 6, 4]
+    _write_pruned_checkpoint(tmp_path / "pruned", counts, silence=False)
+    _write_pruned_checkpoint(tmp_path / "silenced", counts, silence=True)
+    generator = torch.Generator().manual_seed(1)
+    prompts = [
+        {"prompt_token_ids": torch.randint(0, 64, (n,), generator=generator).tolist()}
+        for n in (7, 24, 40)
+    ]
+    sampling = SamplingParams(
+        temperature=0.0,
+        max_tokens=16,
+        logprobs=0,
+        prompt_logprobs=0,
+        ignore_eos=True,
+        detokenize=False,
+    )
+
+    def run(name, **options):
+        llm = LLM(
+            model=str(tmp_path / name),
+            skip_tokenizer_init=True,
+            dtype=dtype,
+            quantization=quantization,
+            attention_backend="TRITON_ATTN",
+            moe_backend="triton",
+            max_model_len=128,
+            max_num_seqs=4,
+            enable_prefix_caching=False,
+            gpu_memory_utilization=0.2,
+            compilation_config={
+                "backend": backend,
+                "cudagraph_mode": "FULL_AND_PIECEWISE",
+                "splitting_ops": [
+                    "vllm::unified_attention_with_output",
+                    "vllm::unified_kv_cache_update",
+                    "vllm::grug_moe_short_conv",
+                ],
+            },
+            **options,
+        )
+        assert (
+            llm.llm_engine.vllm_config.compilation_config.cudagraph_mode
+            == CUDAGraphMode.FULL_AND_PIECEWISE
+        )
+        (names,) = llm.apply_model(
+            lambda model: [name for name, _ in model.named_parameters()]
+        )
+        # One at a time: tensor-wide FP8 scales depend on what shares the batch.
+        outputs = [llm.generate([prompt], sampling)[0] for prompt in prompts]
+        # Deleting the LLM does not stop its engine process, which holds the GPU.
+        llm.llm_engine.engine_core.shutdown()
+        del llm
+        cleanup_dist_env_and_memory()
+        tokens = [list(output.outputs[0].token_ids) for output in outputs]
+        logprobs = [
+            value
+            for output in outputs
+            for value in _target_logprobs(output)
+            + [
+                entry[token].logprob
+                for token, entry in zip(
+                    output.outputs[0].token_ids, output.outputs[0].logprobs
+                )
+            ]
+        ]
+        return names, tokens, torch.tensor(logprobs)
+
+    _, expected_tokens, expected = run("silenced")
+    pruned = [run("pruned")]
+    if dtype == "float32":
+        # The config alone empties layers of a checkpoint that still holds them.
+        override = {"num_experts_per_layer": [0, 0, 0, 6, 6]}
+        pruned.append(run("silenced", hf_overrides=override))
+    for names, tokens, logprobs in pruned:
+        routed_layers = {name.split(".")[2] for name in names if ".mlp." in name}
+        assert routed_layers == {"3", "4"}
+        assert tokens == expected_tokens
+        if (dtype, backend) != ("bfloat16", "inductor"):
+            torch.testing.assert_close(logprobs, expected, rtol=0, atol=1e-4)
