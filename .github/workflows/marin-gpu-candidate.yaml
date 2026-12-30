@@ -219,7 +219,7 @@ jobs:
         run: |
           mkdir -p artifacts
           CACHE_AUTH=()
-          if [[ -f "${{ steps.cache-auth.outputs.credentials_file_path }}" ]]; then
+          if [[ "${{ steps.cache-auth.outcome }}" == "success" ]] && [[ -f "${{ steps.cache-auth.outputs.credentials_file_path }}" ]]; then
             CACHE_AUTH=(--secret "id=gcs-credentials,src=${{ steps.cache-auth.outputs.credentials_file_path }}")
           fi
           docker buildx build \
