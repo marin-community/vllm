@@ -2310,9 +2310,13 @@ def test_grug_moe_expert_weight_scales_load_into_fused_moe_layout(split: bool):
             mapped = _try_load_grug_expert_weight(name, shard, params_dict)
             assert mapped is not None
 
-    torch.testing.assert_equal(w13_scale[:, :intermediate_dim, :], gate_scale)
-    torch.testing.assert_equal(w13_scale[:, intermediate_dim:, :], up_scale)
-    torch.testing.assert_equal(w2_scale, down_scale)
+    torch.testing.assert_close(
+        w13_scale[:, :intermediate_dim, :], gate_scale, rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        w13_scale[:, intermediate_dim:, :], up_scale, rtol=0, atol=0
+    )
+    torch.testing.assert_close(w2_scale, down_scale, rtol=0, atol=0)
 
 
 def test_grug_moe_tiny_decoder_layer_matches_reference_math():
