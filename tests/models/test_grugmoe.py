@@ -18,6 +18,7 @@ from torch import nn
 from transformers import AutoConfig
 
 from tests.utils import ensure_current_vllm_config
+from vllm import LLM, SamplingParams
 from vllm.config import (
     CUDAGraphMode,
     get_current_vllm_config,
@@ -50,6 +51,7 @@ from vllm.model_executor.models.grugmoe import (
     GrugMoeRouter,
     GrugMoeRuntimeConfig,
     GrugMoeShortConv,
+    _log_scaling_factor,
     _raise_for_unsupported_modes,
     _try_load_grug_expert_weight,
     get_grug_moe_runtime_info,
@@ -273,6 +275,7 @@ class _CaptureAttention(nn.Module):
     def __init__(self, q_size: int) -> None:
         super().__init__()
         self.q_size = q_size
+        self.q: torch.Tensor | None = None
         self.k: torch.Tensor | None = None
         self.v: torch.Tensor | None = None
 
@@ -282,6 +285,7 @@ class _CaptureAttention(nn.Module):
         k: torch.Tensor,
         v: torch.Tensor,
     ) -> torch.Tensor:
+        self.q = q
         self.k = k
         self.v = v
         return torch.zeros(q.shape[0], self.q_size, dtype=q.dtype)
@@ -461,11 +465,20 @@ def test_grug_moe_hf_config_loads_exported_artifact_config(tmp_path):
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
 @pytest.mark.parametrize(
-    ("schema", "priority", "single_round"),
-    [(1, None, True), (1, ["native"], False), (2, None, False)],
+    ("schema", "dtype", "quantization", "checkpoint_fp8", "priority", "single_round"),
+    [
+        (1, "bfloat16", None, False, None, True),
+        (1, "bfloat16", None, False, ["native"], False),
+        (2, "bfloat16", None, False, None, False),
+        (2, "bfloat16", None, False, ["vllm_c"], True),
+        (1, "bfloat16", "fp8", False, None, False),
+        (1, "bfloat16", "fp8", False, ["vllm_c"], True),
+        (1, "bfloat16", None, True, None, False),
+        (1, "float16", None, False, None, False),
+    ],
 )
-def test_grug_moe_norm_defaults_follow_training_rounding(
-    tmp_path, schema, priority, single_round,
+def test_grug_moe_norm_selection_preserves_rounding(
+    tmp_path, schema, dtype, quantization, checkpoint_fp8, priority, single_round
 ):
     GrugMoeConfig(
         architectures=["GrugMoeForCausalLM"],
@@ -476,19 +489,26 @@ def test_grug_moe_norm_defaults_follow_training_rounding(
         max_position_embeddings=128,
         sliding_window=128,
         grugmoe_artifact_schema_version=schema,
+        quantization_config=(
+            {"quant_method": "fp8", "activation_scheme": "dynamic"}
+            if checkpoint_fp8
+            else None
+        ),
     ).save_pretrained(tmp_path)
     config = EngineArgs(
         model=str(tmp_path),
         skip_tokenizer_init=True,
-        dtype="bfloat16",
+        dtype=dtype,
+        quantization=quantization,
         compilation_config={"mode": 3},
         kernel_config=KernelConfig(
             ir_op_priority=IrOpPriorityConfig(rms_norm=priority or [])
         ),
     ).create_engine_config()
+    dtype = config.model_config.dtype
     inputs = torch.tensor(
         [[-0.75, 0.25, 0.5, 1.0], [0.125, -0.375, 0.875, -1.25]],
-        dtype=torch.bfloat16,
+        dtype=dtype,
         device="cuda",
     )
     eps = 1e-5
@@ -496,7 +516,7 @@ def test_grug_moe_norm_defaults_follow_training_rounding(
         set_current_vllm_config(config),
         config.kernel_config.ir_op_priority.set_priority(),
     ):
-        norm = RMSNorm(4, eps=eps, dtype=torch.bfloat16).cuda()
+        norm = RMSNorm(4, eps=eps, dtype=dtype).cuda()
         with torch.no_grad():
             norm.weight.copy_(torch.tensor([0.75, 1.25, 0.5, 1.5]))
             actual = norm(inputs)
@@ -504,8 +524,8 @@ def test_grug_moe_norm_defaults_follow_training_rounding(
             inputs.double().square().mean(dim=-1, keepdim=True) + eps
         )
         if not single_round:
-            normalized = normalized.bfloat16().double()
-        expected = (normalized * norm.weight.double()).bfloat16()
+            normalized = normalized.to(dtype).double()
+        expected = (normalized * norm.weight.double()).to(dtype)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
@@ -569,59 +589,6 @@ def test_grug_moe_hf_config_loads_hero_fields(tmp_path):
     assert vllm_config.model_config.is_hybrid is True
     assert vllm_config.model_config.has_inner_state is True
     assert vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
-@pytest.mark.parametrize(
-    "additional_config,quantization,cache_dtype,global_heads",
-    [
-        ({}, None, "auto", 6),
-        ({"grug_logical_kv_cache": True}, None, "auto", 6),
-        ({"grug_logical_kv_cache": False}, None, "auto", 12),
-        ({}, "fp8", "auto", 6),
-        ({}, None, "fp8", 12),
-    ],
-)
-def test_hero_native_gqa_uses_distinct_cache_heads(
-    tmp_path, additional_config, quantization, cache_dtype, global_heads
-):
-    # Keep the checkpoint's head geometry with inexpensive projections and experts.
-    GrugMoeConfig(
-        architectures=["GrugMoeForCausalLM"],
-        vocab_size=128,
-        hidden_size=128,
-        intermediate_size=64,
-        num_experts=4,
-        num_experts_per_tok=2,
-        num_hidden_layers=2,
-        num_attention_heads=48,
-        num_key_value_heads=12,
-        local_kv_heads=12,
-        global_kv_heads=6,
-        head_dim=128,
-        max_position_embeddings=4096,
-        sliding_window=128,
-        grugmoe_artifact_schema_version=2,
-    ).save_pretrained(tmp_path)
-    vllm_config = EngineArgs(
-        model=str(tmp_path),
-        skip_tokenizer_init=True,
-        dtype="bfloat16",
-        quantization=quantization,
-        kv_cache_dtype=cache_dtype,
-        additional_config=additional_config,
-    ).create_engine_config()
-    with set_current_vllm_config(vllm_config), set_default_torch_dtype(torch.bfloat16):
-        model = GrugMoeModel(vllm_config=vllm_config)
-        specs = [
-            layer.self_attn.attn.get_kv_cache_spec(vllm_config)
-            for layer in model.layers
-        ]
-    assert [spec.num_kv_heads for spec in specs] == [12, global_heads]
-    assert specs[1].page_size_bytes == (
-        2 * vllm_config.cache_config.block_size * global_heads * 128
-        * (1 if cache_dtype == "fp8" else 2)
-    )
 
 
 @pytest.mark.parametrize(
@@ -1417,15 +1384,23 @@ def test_hero_grug_moe_sconv_preserves_request_history_and_isolation():
     torch.testing.assert_close(decode_output, expected_decode)
     torch.testing.assert_close(decode, original_decode, rtol=0, atol=0)
     torch.testing.assert_close(
+        module.kv_cache[0][1], torch.vstack((request_a[1:], decode[:1])), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        module.kv_cache[0][2], torch.vstack((request_b, decode[1:2])), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
         module.kv_cache[0][0], torch.zeros_like(module.kv_cache[0][0]), rtol=0, atol=0
     )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_hero_grug_moe_sconv_padded_decode_zeros_inactive_rows():
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_hero_grug_moe_sconv_padded_decode_zeros_inactive_rows(dtype):
     prefix = "hero.sconv.padding"
-    module = GrugMoeShortConv(2, 4, torch.bfloat16, None, prefix).cuda()
+    module = GrugMoeShortConv(2, 4, dtype, None, prefix).cuda()
     module.weight.data.fill_(1)
+    module.weight.data[0].fill_(1.0625)
     module.kv_cache = (torch.zeros(2, 3, 2, device="cuda", dtype=torch.bfloat16),)
     metadata = ShortConvAttentionMetadata(
         num_prefills=0,
@@ -1446,8 +1421,9 @@ def test_hero_grug_moe_sconv_padded_decode_zeros_inactive_rows():
         num_computed_tokens_p=None,
         seq_lens=torch.tensor([1], device="cuda"),
     )
-    for value, expected in ((2.0, 2.0), (3.0, 5.0)):
-        hidden = torch.full((4, 2), float("nan"), device="cuda", dtype=torch.bfloat16)
+    # Both operands fit BF16 exactly; their product needs FP32 output precision.
+    for value, expected in ((1.0625, 1.12890625), (1.125, 2.2578125)):
+        hidden = torch.full((4, 2), float("nan"), device="cuda", dtype=dtype)
         hidden[0].fill_(value)
         output = torch.full_like(hidden, float("nan"))
         with set_forward_context(
@@ -1594,6 +1570,7 @@ def test_grug_moe_online_fp8_loading_matches_vllm(monkeypatch):
 
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
     padding_rows = 5
     padded = F.pad(x, (0, 0, 0, padding_rows))
     is_padding = torch.arange(padded.shape[0], device=x.device) >= x.shape[0]
@@ -1774,16 +1751,17 @@ def test_grug_moe_tiny_decoder_layer_matches_reference_math():
     torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-6)
 
 
-@pytest.mark.parametrize("logical_kv_cache", [False, True])
+@pytest.mark.parametrize(
+    "logical_kv_cache", [None, False, True],
+    ids=["snowball", "hero-repeated", "hero-native"],
+)
 def test_grug_xsa_correction_and_gate_match_reference_math(logical_kv_cache):
-    cfg = replace(
-        _tiny_config(),
-        artifact_schema_version=2,
-        num_kv_heads=2,
-        local_kv_heads=1,
-        global_kv_heads=2,
-        logical_kv_cache=logical_kv_cache,
-    ).validate()
+    cfg = _tiny_config()
+    if logical_kv_cache is not None:
+        cfg = replace(
+            cfg, artifact_schema_version=2, num_kv_heads=2, local_kv_heads=1,
+            global_kv_heads=2, logical_kv_cache=logical_kv_cache,
+        ).validate()
     attn = GrugMoeAttention(
         cfg,
         cache_config=None,
@@ -1808,7 +1786,9 @@ def test_grug_xsa_correction_and_gate_match_reference_math(logical_kv_cache):
     with torch.no_grad():
         attn.attn_gate.weight.copy_(gate_weight)
 
-    cached_values = value_states if logical_kv_cache else value_states.repeat(1, 2)
+    cached_values = value_states
+    if logical_kv_cache is False:
+        cached_values = value_states[:, None, :].expand(2, 2, 2).reshape(2, 4)
     actual = attn.apply_xsa(hidden_states, attn_output, cached_values)
 
     aligned_value = value_states.view(2, 1, 2).expand(2, 2, 2)
@@ -1920,3 +1900,325 @@ def test_hero_yarn_rejects_full_dimension_amplitude_rescaling():
                 "mscale_all_dim": 1.0,
             },
         )
+
+
+def _log_scaled_hero_config(n_floor: int, alpha: float, power: float):
+    return replace(
+        _tiny_hero_config(),
+        artifact_schema_version=3,
+        sconv=False,
+        log_scaling_n_floor=n_floor,
+        log_scaling_alpha=alpha,
+        log_scaling_power=power,
+    ).validate()
+
+
+def test_log_scaling_factor_matches_the_training_model():
+    # Marin's hero values: floor 65536, slope 0.1, power 2 give 1.296 at 262144.
+    cfg = _log_scaled_hero_config(65536, 0.1, 2.0)
+    visible_keys = torch.tensor([1, 65536, 131072, 262144])
+
+    factor = _log_scaling_factor(visible_keys, cfg)
+
+    expected = torch.tensor([1.0, 1.0, 1.143433966251171, 1.2964769927807063])
+    torch.testing.assert_close(factor, expected, rtol=1e-6, atol=0)
+
+
+@pytest.mark.parametrize("logical_kv_cache", [False, True])
+def test_log_scaling_scales_each_global_query_by_its_own_position(logical_kv_cache):
+    cfg = replace(
+        _log_scaled_hero_config(4, 0.5, 2.0), logical_kv_cache=logical_kv_cache
+    )
+    q = torch.linspace(-1.0, 1.0, 4 * 16).view(4, 16)
+    k = torch.linspace(1.0, 2.0, 4 * 8).view(4, 8)
+    positions = torch.tensor([0, 3, 4, 7])
+
+    layer_names = iter(range(100))
+
+    def captured_q(module_cfg, is_global, rows):
+        module = GrugMoeAttention(
+            module_cfg,
+            cache_config=None,
+            params_dtype=torch.float32,
+            sliding_window=None if is_global else module_cfg.sliding_window,
+            use_rope=False,
+            qk_mult_scale=1.0,
+            is_global=is_global,
+            prefix=f"log_scaling.{next(layer_names)}",
+        )
+        module.q_proj = _FixedProjection(q[rows])
+        module.k_proj = _FixedProjection(k[rows])
+        module.v_proj = _FixedProjection(k[rows])
+        capture = _CaptureAttention(module.q_size)
+        module.attn = capture
+        module(positions[rows], torch.zeros(len(positions[rows]), cfg.hidden_dim))
+        assert capture.q is not None
+        return capture.q
+
+    all_rows = slice(None)
+    off = replace(
+        cfg,
+        log_scaling_n_floor=None,
+        log_scaling_alpha=None,
+        log_scaling_power=None,
+    ).validate()
+    # A query that sees n keys is scaled by (1 + 0.5 ln(max(n / 4, 1)))^2.
+    factor = torch.tensor(
+        [1.0, 1.0, (1 + 0.5 * math.log(5 / 4)) ** 2, (1 + 0.5 * math.log(2)) ** 2]
+    )
+    torch.testing.assert_close(
+        captured_q(cfg, True, all_rows),
+        captured_q(off, True, all_rows) * factor[:, None],
+    )
+    torch.testing.assert_close(
+        captured_q(cfg, False, all_rows), captured_q(off, False, all_rows)
+    )
+    # The factor depends only on a token's own position, so a decode step or a
+    # later prefill chunk gets the same query as the whole prompt at once.
+    torch.testing.assert_close(
+        captured_q(cfg, True, slice(3, 4)), captured_q(cfg, True, all_rows)[3:]
+    )
+
+
+def _write_hero_config(path, **fields) -> None:
+    path.mkdir()
+    (path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["GrugMoeForCausalLM"],
+                "model_type": "grug_moe",
+                "vocab_size": 64,
+                "hidden_size": 16,
+                "moe_intermediate_size": 6,
+                "shared_expert_intermediate_size": 5,
+                "num_shared_experts": 2,
+                "num_experts": 4,
+                "num_experts_per_tok": 2,
+                "latent_dim": 8,
+                "num_hidden_layers": 5,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "local_kv_heads": 1,
+                "global_kv_heads": 2,
+                "head_dim": 32,
+                "max_position_embeddings": 128,
+                "sliding_window": 8,
+                "global_every": 3,
+                "rope_fused": True,
+                "sconv": False,
+                "grugmoe_artifact_schema_version": 2,
+                **fields,
+            }
+        )
+    )
+
+
+_LOG_SCALING_FIELDS = {
+    "grugmoe_artifact_schema_version": 3,
+    "log_scaling_n_floor": 8,
+    "log_scaling_alpha": 0.5,
+    "log_scaling_power": 2.0,
+}
+
+
+@pytest.mark.parametrize(
+    "log_scaling",
+    [
+        dict(log_scaling_n_floor=8, log_scaling_alpha=0.5, log_scaling_power=2.0),
+        # Schema 3 always carries the fields; null turns log scaling off.
+        dict(log_scaling_n_floor=None, log_scaling_alpha=None, log_scaling_power=None),
+    ],
+)
+def test_schema_3_config_loads_log_scaling(tmp_path, log_scaling):
+    _write_hero_config(
+        tmp_path / "model", grugmoe_artifact_schema_version=3, **log_scaling
+    )
+
+    cfg = GrugMoeRuntimeConfig.from_hf_config(
+        get_config(tmp_path / "model", trust_remote_code=False)
+    )
+
+    assert cfg.is_hero
+    assert {name: getattr(cfg, name) for name in log_scaling} == log_scaling
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        # Log scaling without schema 3 would load on a wheel that ignores it.
+        {**_LOG_SCALING_FIELDS, "grugmoe_artifact_schema_version": 2},
+        {**_LOG_SCALING_FIELDS, "log_scaling_power": None},
+    ],
+)
+def test_log_scaling_requires_schema_3_and_all_three_fields(tmp_path, fields):
+    _write_hero_config(tmp_path / "model", **fields)
+    hf_config = get_config(tmp_path / "model", trust_remote_code=False)
+
+    with pytest.raises(ValueError, match="log scaling|log_scaling"):
+        GrugMoeRuntimeConfig.from_hf_config(hf_config)
+
+
+def _scale_dummy_weights(model: nn.Module) -> None:
+    # Dummy weights lie in [-1e-3, 1e-3]; widen them so attention, and with it
+    # the query scale, moves the logits well above float32 noise.
+    with torch.no_grad():
+        for param in model.parameters():
+            param.mul_(300.0)
+
+
+def _target_logprobs(output) -> list[float]:
+    return [
+        next(iter(entry.values())).logprob
+        for entry in output.prompt_logprobs[1:]
+    ]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_log_scaling_is_identical_across_prefill_chunking_prefix_cache_and_decode(
+    tmp_path, monkeypatch
+):
+    # apply_model sends a function to the engine-core process.
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    # flashinfer's sampler JIT-compiles with nvcc, which the CI image lacks.
+    monkeypatch.setenv("VLLM_USE_FLASHINFER_SAMPLER", "0")
+    _write_hero_config(tmp_path / "on", **_LOG_SCALING_FIELDS)
+    _write_hero_config(
+        tmp_path / "off",
+        grugmoe_artifact_schema_version=3,
+        log_scaling_n_floor=None,
+        log_scaling_alpha=None,
+        log_scaling_power=None,
+    )
+    generator = torch.Generator().manual_seed(0)
+    prompt = torch.randint(0, 64, (40,), generator=generator).tolist()
+    greedy = SamplingParams(temperature=0.0, max_tokens=8, logprobs=0, detokenize=False)
+    scored = SamplingParams(
+        temperature=0.0, max_tokens=1, prompt_logprobs=0, detokenize=False
+    )
+
+    def engine(model_dir, max_num_batched_tokens):
+        llm = LLM(
+            model=str(model_dir),
+            skip_tokenizer_init=True,
+            load_format="dummy",
+            dtype="float32",
+            # FlexAttention, the default for float32, recompiles per layer mask.
+            attention_backend="TRITON_ATTN",
+            max_model_len=128,
+            max_num_batched_tokens=max_num_batched_tokens,
+            enable_prefix_caching=True,
+            gpu_memory_utilization=0.2,
+        )
+        llm.apply_model(_scale_dummy_weights)
+        return llm
+
+    llm = engine(tmp_path / "on", 128)
+    decoded = llm.generate({"prompt_token_ids": prompt}, greedy)[0].outputs[0]
+    sequence = prompt + list(decoded.token_ids[:-1])
+    decode_logprobs = [
+        entry[token].logprob
+        for token, entry in zip(decoded.token_ids, decoded.logprobs)
+    ]
+    whole = _target_logprobs(
+        llm.generate({"prompt_token_ids": sequence}, scored)[0]
+    )
+    # Its prompt starts with full blocks cached by the requests above.
+    cached = llm.generate(
+        {"prompt_token_ids": prompt + [decoded.token_ids[0]]}, greedy
+    )[0]
+    del llm
+    cleanup_dist_env_and_memory()
+
+    llm = engine(tmp_path / "on", 16)
+    chunked = _target_logprobs(llm.generate({"prompt_token_ids": sequence}, scored)[0])
+    del llm
+    cleanup_dist_env_and_memory()
+
+    llm = engine(tmp_path / "off", 128)
+    unscaled = _target_logprobs(llm.generate({"prompt_token_ids": sequence}, scored)[0])
+    del llm
+    cleanup_dist_env_and_memory()
+
+    tolerance = {"rtol": 0, "atol": 1e-4}
+    # whole[j - 1] scores token j from the query at position j - 1.
+    torch.testing.assert_close(
+        torch.tensor(whole[len(prompt) - 1 :]),
+        torch.tensor(decode_logprobs[:-1]),
+        **tolerance,
+    )
+    torch.testing.assert_close(torch.tensor(chunked), torch.tensor(whole), **tolerance)
+    assert cached.num_cached_tokens > 0
+    assert list(cached.outputs[0].token_ids[:7]) == list(decoded.token_ids[1:])
+    torch.testing.assert_close(
+        torch.tensor(
+            [
+                entry[token].logprob
+                for token, entry in zip(
+                    cached.outputs[0].token_ids[:7], cached.outputs[0].logprobs
+                )
+            ]
+        ),
+        torch.tensor(decode_logprobs[1:]),
+        **tolerance,
+    )
+    # Queries at positions below the floor of 8 keys are unscaled; later ones
+    # are not, so the comparison above is sensitive to the factor.
+    torch.testing.assert_close(
+        torch.tensor(whole[:8]), torch.tensor(unscaled[:8]), **tolerance
+    )
+    assert (torch.tensor(whole[9:]) - torch.tensor(unscaled[9:])).abs().max() > 1e-2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@pytest.mark.parametrize("schema", [2, 3])
+@pytest.mark.parametrize(
+    "additional_config,quantization,cache_dtype,global_heads",
+    [
+        ({}, None, "auto", 6),
+        ({"grug_logical_kv_cache": True}, None, "auto", 6),
+        ({"grug_logical_kv_cache": False}, None, "auto", 12),
+        ({}, "fp8", "auto", 6),
+        ({}, None, "fp8", 12),
+    ],
+    ids=["auto-bf16", "explicit-native", "explicit-repeated", "fp8-weights", "fp8-kv"],
+)
+def test_hero_native_gqa_uses_distinct_cache_heads(
+    tmp_path, schema, additional_config, quantization, cache_dtype, global_heads
+):
+    # Keep the checkpoint's head geometry with inexpensive projections and experts.
+    GrugMoeConfig(
+        architectures=["GrugMoeForCausalLM"],
+        vocab_size=128,
+        hidden_size=128,
+        intermediate_size=64,
+        num_experts=4,
+        num_experts_per_tok=2,
+        num_hidden_layers=2,
+        num_attention_heads=48,
+        num_key_value_heads=12,
+        local_kv_heads=12,
+        global_kv_heads=6,
+        head_dim=128,
+        max_position_embeddings=4096,
+        sliding_window=128,
+        grugmoe_artifact_schema_version=schema,
+    ).save_pretrained(tmp_path)
+    vllm_config = EngineArgs(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        quantization=quantization,
+        kv_cache_dtype=cache_dtype,
+        additional_config=additional_config,
+    ).create_engine_config()
+    with set_current_vllm_config(vllm_config), set_default_torch_dtype(torch.bfloat16):
+        model = GrugMoeModel(vllm_config=vllm_config)
+        specs = [
+            layer.self_attn.attn.get_kv_cache_spec(vllm_config)
+            for layer in model.layers
+        ]
+    assert [spec.num_kv_heads for spec in specs] == [12, global_heads]
+    assert specs[1].page_size_bytes == (
+        2 * vllm_config.cache_config.block_size * global_heads * 128
+        * (1 if cache_dtype == "fp8" else 2)
+    )
