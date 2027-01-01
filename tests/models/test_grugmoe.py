@@ -6,6 +6,7 @@ import json
 import math
 import os
 import tempfile
+from collections.abc import Iterable
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -70,6 +71,11 @@ def single_rank_model_parallel():
     os.close(fd)
     try:
         with ensure_current_vllm_config():
+            # Tiny CPU math fixtures need plain expert weights. SM100's auto
+            # backend packs/pads them for its GPU kernel. Use the serving
+            # recipe's Triton backend for these small-shape checks.
+            if torch.cuda.is_available():
+                get_current_vllm_config().kernel_config.moe_backend = "triton"
             init_distributed_environment(
                 world_size=1,
                 rank=0,
@@ -770,12 +776,38 @@ def _patch_grug_parallel_runtime(monkeypatch, fake_config, *, is_tpu):
     )
 
 
-def test_grug_moe_preserves_gpu_tensor_parallel_restriction(monkeypatch):
-    fake_config = _minimal_vllm_config_for_mode_check(tensor_parallel_size=8)
-    _patch_grug_parallel_runtime(monkeypatch, fake_config, is_tpu=False)
+@pytest.mark.parametrize("schema,tp_size", [(1, 2), (2, 3), (2, 4), (2, 12)])
+def test_grug_gpu_tp_rejects_unqualified_layouts(monkeypatch, schema, tp_size):
+    """The new Hero modes must not enable unsupported or duplicated layouts."""
+    config = _minimal_vllm_config_for_mode_check(tensor_parallel_size=tp_size)
+    config.model_config = SimpleNamespace(
+        hf_text_config=SimpleNamespace(grugmoe_artifact_schema_version=schema),
+        dtype=torch.bfloat16,
+    )
+    _patch_grug_parallel_runtime(monkeypatch, config, is_tpu=False)
+    with pytest.raises(
+        NotImplementedError, match="requires tensor_parallel_size=1|TP1, TP2 and TP6"
+    ):
+        _raise_for_unsupported_modes(config)
 
-    with pytest.raises(NotImplementedError, match="tensor_parallel_size=1"):
-        _raise_for_unsupported_modes(fake_config)
+
+def test_hero_tp_rejects_split_moe_with_unstable_graph_inputs(monkeypatch):
+    """Reject the TP replay configuration that produced stale reads and NaNs."""
+    config = _minimal_vllm_config_for_mode_check(tensor_parallel_size=2)
+    config.model_config = SimpleNamespace(
+        hf_text_config=SimpleNamespace(grugmoe_artifact_schema_version=2, sconv=True),
+        dtype=torch.bfloat16,
+    )
+    config.compilation_config = SimpleNamespace(
+        cudagraph_mode=CUDAGraphMode.PIECEWISE,
+        splitting_ops=["vllm::grug_moe_short_conv", "vllm::moe_forward"],
+    )
+    _patch_grug_parallel_runtime(monkeypatch, config, is_tpu=False)
+    with pytest.raises(NotImplementedError, match="MoE operations"):
+        _raise_for_unsupported_modes(config)
+    # Native MoE capture must stay usable with the required ShortConv split.
+    config.compilation_config.splitting_ops.remove("vllm::moe_forward")
+    _raise_for_unsupported_modes(config)
 
 
 @pytest.mark.parametrize(
@@ -1247,7 +1279,10 @@ def test_hero_grug_moe_sconv_preserves_request_history_and_isolation():
     )
     request_b = torch.tensor([[10.0, 4.0], [20.0, 8.0]], device="cuda")
     prefill = torch.vstack((request_a, request_b))
-    for profiling_metadata in (None, {}):
+    profiling_cases: tuple[dict[str, ShortConvAttentionMetadata] | None, ...] = (
+        None, {}
+    )
+    for profiling_metadata in profiling_cases:
         # V1 omits all metadata; V2's profiling pass omits Mamba groups from
         # its dictionary. Neither pass may consume or mutate request history.
         with set_forward_context(
@@ -1594,6 +1629,7 @@ def test_grug_moe_expert_weights_load_into_fused_moe_layout(split: bool):
         ("up_proj", up_weight),
         ("down_proj", down_weight),
     ):
+        shards: Iterable[tuple[str, torch.Tensor]]
         if split:
             shards = (
                 (f"experts.{expert_id}.{projection}.weight", weight[expert_id])
